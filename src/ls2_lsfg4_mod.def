@@ -1,0 +1,17 @@
+EXPORTS
+    Activate
+    ApplySettings
+    GetAdapterNames
+    GetDisplayNames
+    GetDwmRefreshRate
+    GetForegroundWindowEx
+    Init
+    IsWindowsBuildAtLeast
+    SetDriverSettings
+    SetWindowsSettings
+    UnInit
+    LsModInitialize
+    LsModShutdown
+    LsModGetApiVersion
+    LsModRegisterVariantResolver
+    LsModGetActiveVariants

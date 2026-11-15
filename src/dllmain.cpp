@@ -1,0 +1,299 @@
+#include "lossless_types.h"
+#include "mod_hooks.h"
+
+#include <shlwapi.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+#ifdef LSMOD_BUILDING_DLL
+#define LSMOD_EXPORT extern "C" __declspec(dllexport)
+#else
+#define LSMOD_EXPORT extern "C"
+#endif
+
+namespace {
+
+constexpr const char* kProxyExportNames[11] = {
+    "Activate",
+    "ApplySettings",
+    "GetAdapterNames",
+    "GetDisplayNames",
+    "GetDwmRefreshRate",
+    "GetForegroundWindowEx",
+    "Init",
+    "IsWindowsBuildAtLeast",
+    "SetDriverSettings",
+    "SetWindowsSettings",
+    "UnInit",
+};
+
+HMODULE g_self_module = nullptr;
+HMODULE g_orig_lossless_dll = nullptr;
+HANDLE  g_init_thread = nullptr;
+std::atomic<bool> g_stop_worker{false};
+std::once_flag g_init_once;
+std::once_flag g_proxy_once;
+
+std::wstring ResolveSelfDir(HMODULE mod) {
+    wchar_t buf[MAX_PATH]{};
+    if (mod && GetModuleFileNameW(mod, buf, MAX_PATH)) {
+        PathRemoveFileSpecW(buf);
+        return std::wstring(buf);
+    }
+    return L".";
+}
+
+bool IsSelfNamedLosslessDll(HMODULE mod) {
+    wchar_t buf[MAX_PATH]{};
+    if (!mod || !GetModuleFileNameW(mod, buf, MAX_PATH)) {
+        return false;
+    }
+    const wchar_t* fname = PathFindFileNameW(buf);
+    return fname && _wcsicmp(fname, L"Lossless.dll") == 0;
+}
+
+void EnsureModInitialized() {
+    std::call_once(g_init_once, []() {
+        const std::wstring ini_path = ResolveSelfDir(g_self_module) + L"\\ls2_lsfg4_mod.ini";
+        const lsmod::ModConfig cfg = lsmod::LoadModConfigFromIni(ini_path);
+        lsmod::ModHooks::Instance().Initialize(cfg, g_self_module);
+    });
+}
+
+DWORD WINAPI InitWorkerProc(LPVOID param) {
+    auto* mod = static_cast<HMODULE>(param);
+    EnsureModInitialized();
+
+    // When deployed as drop-in Lossless.dll proxy, hooks attach synchronously on ResolveLosslessExport.
+    if (IsSelfNamedLosslessDll(mod)) {
+        return 0;
+    }
+
+    // Injected mode: .NET 9 (LosslessScaling.dll) delay-loads Lossless.dll upon first P/Invoke.
+    for (int attempt = 0; attempt < 300 && !g_stop_worker.load(std::memory_order_relaxed); ++attempt) {
+        HMODULE lossless = GetModuleHandleW(L"Lossless.dll");
+        if (lossless && lossless != mod) {
+            lsmod::ModHooks::Instance().InstallModuleHooks(lossless);
+            return 0;
+        }
+        Sleep(100);
+    }
+    if (!g_stop_worker.load(std::memory_order_relaxed)) {
+        lsmod::LogMessage(L"WARN", L"Timed out waiting for Lossless.dll P/Invoke load.");
+    }
+    return 0;
+}
+
+} // namespace
+
+extern "C" {
+void* g_proxy_targets[11] = {};
+
+void* ResolveLosslessExport(uint32_t index) {
+    std::call_once(g_proxy_once, []() {
+        EnsureModInitialized();
+        static constexpr const wchar_t* kBackupNames[] = {
+            L"Lossless_orig.dll",
+            L"Lossless_ori.dll",
+            L"Lossless.orig.dll",
+            L"Lossless_backup.dll",
+            L"Lossless_real.dll",
+        };
+        const std::wstring self_dir = ResolveSelfDir(g_self_module);
+        for (const wchar_t* candidate : kBackupNames) {
+            const std::wstring orig_path = self_dir + L"\\" + candidate;
+            if (GetFileAttributesW(orig_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                continue;
+            }
+            g_orig_lossless_dll = LoadLibraryW(orig_path.c_str());
+            if (g_orig_lossless_dll) {
+                lsmod::LogMessage(L"INFO", L"Drop-in proxy loaded original DLL: %ls", orig_path.c_str());
+                break;
+            }
+        }
+        if (!g_orig_lossless_dll) {
+            lsmod::LogMessage(L"ERR", L"Drop-in proxy failed finding Lossless_orig.dll / Lossless_ori.dll in %ls (err=%lu).",
+                              self_dir.c_str(), GetLastError());
+            return;
+        }
+        for (size_t i = 0; i < 11; ++i) {
+            g_proxy_targets[i] = reinterpret_cast<void*>(
+                GetProcAddress(g_orig_lossless_dll, kProxyExportNames[i]));
+        }
+        lsmod::ModHooks::Instance().InstallModuleHooks(g_orig_lossless_dll);
+    });
+    return (index < 11u) ? g_proxy_targets[index] : nullptr;
+}
+} // extern "C"
+
+// Called by the ApplySettings thunk with ApplySettings' 3rd (scalingType) and 9th
+// (frameGenerationType) arguments, before the call is forwarded unchanged to Lossless_ori.dll.
+// Lossless_ori.dll!ApplySettings (0x18002be80, REA/Ghidra) only stores these into globals
+// (DAT_1800505c0 / DAT_180050578), so choosing the LS2/LSFG4 variant here is race-free.
+extern "C" void LsModPreApplySettings(int scaling_type, int frame_generation_type) {
+    EnsureModInitialized();
+    lsmod::ModHooks::Instance().OnApplySettings(scaling_type, frame_generation_type);
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+// Preserves all x64 fastcall argument registers (rcx, rdx, r8, r9, xmm0..xmm3) on lazy init,
+// then tail-jumps to the real Lossless_orig.dll export without touching stack arguments 5+.
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".macro DEFINE_LS_PROXY idx, name\n"
+    ".text\n"
+    ".globl \\name\n"
+    ".def \\name; .scl 2; .type 32; .endef\n"
+    "\\name:\n"
+    "    mov eax, \\idx\n"
+    "    lea r10, [rip + g_proxy_targets]\n"
+    "    mov rax, qword ptr [r10 + rax*8]\n"
+    "    test rax, rax\n"
+    "    jz 1f\n"
+    "    jmp rax\n"
+    "1:\n"
+    "    sub rsp, 136\n"
+    "    mov qword ptr [rsp + 32], rcx\n"
+    "    mov qword ptr [rsp + 40], rdx\n"
+    "    mov qword ptr [rsp + 48], r8\n"
+    "    mov qword ptr [rsp + 56], r9\n"
+    "    movdqa xmmword ptr [rsp + 64], xmm0\n"
+    "    movdqa xmmword ptr [rsp + 80], xmm1\n"
+    "    movdqa xmmword ptr [rsp + 96], xmm2\n"
+    "    movdqa xmmword ptr [rsp + 112], xmm3\n"
+    "    mov ecx, \\idx\n"
+    "    call ResolveLosslessExport\n"
+    "    movdqa xmm3, xmmword ptr [rsp + 112]\n"
+    "    movdqa xmm2, xmmword ptr [rsp + 96]\n"
+    "    movdqa xmm1, xmmword ptr [rsp + 80]\n"
+    "    movdqa xmm0, xmmword ptr [rsp + 64]\n"
+    "    mov r9, qword ptr [rsp + 56]\n"
+    "    mov r8, qword ptr [rsp + 48]\n"
+    "    mov rdx, qword ptr [rsp + 40]\n"
+    "    mov rcx, qword ptr [rsp + 32]\n"
+    "    add rsp, 136\n"
+    "    test rax, rax\n"
+    "    jz 2f\n"
+    "    jmp rax\n"
+    "2:\n"
+    "    xor eax, eax\n"
+    "    ret\n"
+    ".endm\n"
+    "DEFINE_LS_PROXY 0,  Activate\n"
+    "DEFINE_LS_PROXY 1,  LsProxy_ApplySettings_Forward\n"
+    "DEFINE_LS_PROXY 2,  GetAdapterNames\n"
+    "DEFINE_LS_PROXY 3,  GetDisplayNames\n"
+    "DEFINE_LS_PROXY 4,  GetDwmRefreshRate\n"
+    "DEFINE_LS_PROXY 5,  GetForegroundWindowEx\n"
+    "DEFINE_LS_PROXY 6,  Init\n"
+    "DEFINE_LS_PROXY 7,  IsWindowsBuildAtLeast\n"
+    "DEFINE_LS_PROXY 8,  SetDriverSettings\n"
+    "DEFINE_LS_PROXY 9,  SetWindowsSettings\n"
+    "DEFINE_LS_PROXY 10, UnInit\n"
+    // ApplySettings: 33 cdecl args (REA-verified: i4,i4,i4,i4,r4,bool,i4,bool,i4,...).
+    // arg3 (scalingType) is in r8; arg9 (frameGenerationType) is at [entry_rsp + 9*8].
+    // Every register and stack slot is restored before the tail-jump, so the ABI is untouched.
+    ".text\n"
+    ".globl ApplySettings\n"
+    ".def ApplySettings; .scl 2; .type 32; .endef\n"
+    "ApplySettings:\n"
+    "    sub rsp, 136\n"
+    "    mov qword ptr [rsp + 32], rcx\n"
+    "    mov qword ptr [rsp + 40], rdx\n"
+    "    mov qword ptr [rsp + 48], r8\n"
+    "    mov qword ptr [rsp + 56], r9\n"
+    "    movdqa xmmword ptr [rsp + 64], xmm0\n"
+    "    movdqa xmmword ptr [rsp + 80], xmm1\n"
+    "    movdqa xmmword ptr [rsp + 96], xmm2\n"
+    "    movdqa xmmword ptr [rsp + 112], xmm3\n"
+    "    mov ecx, r8d\n"
+    "    mov edx, dword ptr [rsp + 208]\n"
+    "    call LsModPreApplySettings\n"
+    "    movdqa xmm3, xmmword ptr [rsp + 112]\n"
+    "    movdqa xmm2, xmmword ptr [rsp + 96]\n"
+    "    movdqa xmm1, xmmword ptr [rsp + 80]\n"
+    "    movdqa xmm0, xmmword ptr [rsp + 64]\n"
+    "    mov r9, qword ptr [rsp + 56]\n"
+    "    mov r8, qword ptr [rsp + 48]\n"
+    "    mov rdx, qword ptr [rsp + 40]\n"
+    "    mov rcx, qword ptr [rsp + 32]\n"
+    "    add rsp, 136\n"
+    "    jmp LsProxy_ApplySettings_Forward\n"
+    ".att_syntax prefix\n"
+);
+#endif
+
+LSMOD_EXPORT BOOL WINAPI LsModInitialize(HMODULE target_lossless_dll) {
+    EnsureModInitialized();
+    if (target_lossless_dll && target_lossless_dll != g_self_module) {
+        return lsmod::ModHooks::Instance().InstallModuleHooks(target_lossless_dll) ? TRUE : FALSE;
+    }
+    if (g_orig_lossless_dll) {
+        return lsmod::ModHooks::Instance().InstallModuleHooks(g_orig_lossless_dll) ? TRUE : FALSE;
+    }
+    if (HMODULE lossless = GetModuleHandleW(L"Lossless.dll")) {
+        if (lossless != g_self_module) {
+            return lsmod::ModHooks::Instance().InstallModuleHooks(lossless) ? TRUE : FALSE;
+        }
+    }
+    return TRUE;
+}
+
+// ---- Managed UI bridge (LS2LSFG4.UiHook.dll startup hook) ----------------------------
+// API version 2: LS2 / LSFG 4 exposed as separate UI options.
+LSMOD_EXPORT int __cdecl LsModGetApiVersion() {
+    return 2;
+}
+
+LSMOD_EXPORT void __cdecl LsModRegisterVariantResolver(lsmod::VariantResolverFn fn) {
+    EnsureModInitialized();
+    lsmod::ModHooks::Instance().SetVariantResolver(fn);
+    lsmod::LogMessage(L"INFO", L"UI variant resolver %ls.", fn ? L"registered" : L"cleared");
+}
+
+LSMOD_EXPORT int __cdecl LsModGetActiveVariants() {
+    return lsmod::ModHooks::Instance().ActiveVariantBits();
+}
+
+LSMOD_EXPORT void WINAPI LsModShutdown() {
+    g_stop_worker.store(true, std::memory_order_relaxed);
+    lsmod::ModHooks::Instance().Shutdown();
+    if (g_orig_lossless_dll) {
+        FreeLibrary(g_orig_lossless_dll);
+        g_orig_lossless_dll = nullptr;
+    }
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+    (void)lpReserved;
+    switch (ul_reason_for_call) {
+    case DLL_PROCESS_ATTACH:
+        g_self_module = hModule;
+        g_stop_worker.store(false, std::memory_order_relaxed);
+        DisableThreadLibraryCalls(hModule);
+        if (!IsSelfNamedLosslessDll(hModule)) {
+            g_init_thread = CreateThread(nullptr, 0, InitWorkerProc, hModule, 0, nullptr);
+        }
+        break;
+    case DLL_PROCESS_DETACH:
+        g_stop_worker.store(true, std::memory_order_relaxed);
+        if (g_init_thread) {
+            WaitForSingleObject(g_init_thread, 2000);
+            CloseHandle(g_init_thread);
+            g_init_thread = nullptr;
+        }
+        lsmod::ModHooks::Instance().Shutdown();
+        if (g_orig_lossless_dll && !lpReserved) {
+            FreeLibrary(g_orig_lossless_dll);
+            g_orig_lossless_dll = nullptr;
+        }
+        break;
+    default:
+        break;
+    }
+    return TRUE;
+}

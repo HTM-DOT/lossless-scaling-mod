@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- End-to-end harness: mimics the LosslessScaling.dll members the UI hook relies on. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>UiHarness</AssemblyName>
+    <RootNamespace>UI</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <StartupObject>UI.HarnessProgram</StartupObject>
+  </PropertyGroup>
+</Project>
