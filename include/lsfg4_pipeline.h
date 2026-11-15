@@ -48,7 +48,7 @@ public:
 
     // Test helpers: run the passes directly with caller-bound t0..t4 / s0 / s1 / u0 / b0 state.
     bool RunSceneCutForTesting(ID3D11DeviceContext* ctx, float* out_cut);
-    void SetParamsForTesting(float consistency_weight, float scene_cut_threshold, float occlusion_fallback);
+    void SetParamsForTesting(float consistency_weight, float scene_cut_threshold, float occlusion_fallback, float logit_smoothing = 0.0f, float flow_smoothing = 0.0f);
 
 private:
     bool InitializeDeviceUnlocked(ID3D11Device* device);

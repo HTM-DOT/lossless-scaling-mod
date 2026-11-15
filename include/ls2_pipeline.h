@@ -40,10 +40,15 @@ public:
     // Test hook: override the shader parameters (AA, deringing, ...) without an INI file.
     void SetParamsForTesting(float sharpness, float deringing, float antialiasing, float detail_strength);
     void SetDetailSourceForTesting(Ls2DetailSource source);
+    void SetUpscaleModeForTesting(uint32_t mode);
+    uint64_t ReconstructCount() const { return reconstruct_count_; }
 
 private:
     bool InitializeDeviceUnlocked(ID3D11Device* device);
     bool EnsureResourcesUnlocked(ID3D11Device* device, uint32_t in_width, uint32_t in_height);
+    bool EnsureAaResourcesUnlocked(uint32_t w, uint32_t h, bool hdr);
+    bool RunEdgeAaUnlocked(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* input, uint32_t w, uint32_t h);
+    void ResetAaResourcesUnlocked();
     void ResetResourcesUnlocked();
     void ShutdownUnlocked();
     bool UpdateParamsBuffer(ID3D11DeviceContext* ctx, float detail_gain);
@@ -56,6 +61,8 @@ private:
     bool shaders_compiled_ = false;
     bool has_fresh_residual_ = false;
     bool frame_uses_fused_ = false;
+    bool frame_aa_ran_ = false;
+    uint64_t reconstruct_count_ = 0;
     uint8_t frame_preset_ = 0;
     uint32_t cached_in_w_ = 0;
     uint32_t cached_in_h_ = 0;
@@ -63,6 +70,15 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_fused_detail_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_reconstruct_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_edge_aa_;
+
+    // Input-resolution anti-aliased copy of LS's input (CS_LS2_EdgeAA output).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> aa_tex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> aa_srv_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> aa_uav_;
+    uint32_t aa_w_ = 0;
+    uint32_t aa_h_ = 0;
+    DXGI_FORMAT aa_fmt_ = DXGI_FORMAT_UNKNOWN;
     Microsoft::WRL::ComPtr<ID3D11Buffer> params_cb_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_clamp_sampler_;
 

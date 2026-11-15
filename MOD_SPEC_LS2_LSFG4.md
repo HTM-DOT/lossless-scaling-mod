@@ -6,6 +6,85 @@
 
 ---
 
+## V4 — cursor lock, texture/colour fidelity, fast-motion frame generation (measured)
+
+### V4.1 Right-click camera lock (REA)
+`Lossless_ori.dll` runs a cursor thread (`FUN_18002cc70`) that every 100 ms, when "Clip Cursor" is on (`ApplySettings` arg 15 → `DAT_18004d301`) and the game is foreground, calls `GetClipCursor` and re-applies `ClipCursor(&scaled_rect)` whenever the current clip differs. The system has a single clip rectangle, so a game's point lock (held right mouse button) is replaced within 100 ms. V4 hooks `USER32!ClipCursor` in `Lossless_ori.dll`'s IAT and skips the call when the current clip is a point lock (≤ 16×16 px) inside the requested rect (`[Cursor] PreserveGameLock=1`). Larger clips behave exactly as before.
+
+### V4.2 Integrated GPU crash
+Windows Error Reporting: `LosslessScaling.exe` access violation (0xc0000005) inside `igd10um64xe.DLL` 31.0.101.4502 (Intel driver); `Lossless.dll` is not on the faulting stack. Not addressed (user request).
+
+### V4.3 LS2 V4 (WARP, 8×8-supersampled ground truth; scene now includes saturated colours and fine texture)
+
+| | staircase | ΔE edges | ΔE saturated | texture corr | texture energy |
+|---|---|---|---|---|---|
+| bilinear | 0.259 | 7.25 | 1.71 | 0.970 | 0.83 |
+| LS1 | 0.281 | 8.60 | 1.82 | 0.903 | 1.36 |
+| LS2 V3 | 0.154 | 7.91 | 1.82 | 0.794 | 1.05 |
+| **LS2 V4** | **0.151** | **6.58** | 1.74 | **0.977** | **1.06** |
+
+Root causes found by sweeps: the V3 directional kernel took its orientation from a vector sum of gradients (random in texture) and clamped every pixel to the 2×2 hull (flattening texture peaks). V4 uses a structure tensor (coherence) × monotonicity ("stepness") to decide step edge vs texture: step edges get the stretched windowed-sinc kernel and the 2×2 anti-ringing clamp; texture gets a linear Gaussian/windowed-sinc mix with no clamp (real detail, contrast ≈ ground truth). EdgeAA skips "edges" shorter than 3.5 texels (texture). CNN detail strength default 0.30.
+
+### V4.4 LSFG 4 in fast motion (racing test: road panning 8/16/24 px per real frame, static car, noisy flow candidates)
+
+| speed | Shader 256 | LSFG 4 V3 | **LSFG 4 V4 (flow smoothing)** | car-edge band 256 → V4 |
+|---|---|---|---|---|
+| 8 px | 0.0403 | 0.0400 | **0.0297** | 0.0955 → 0.0874 |
+| 16 px | 0.0585 | 0.0586 | **0.0502** | 0.1179 → 0.1127 |
+| 24 px | 0.0663 | 0.0662 | **0.0618** | 0.1336 → 0.1286 |
+
+Edge-preserving (bilateral, 8 taps at 4 px, tolerance scaled with speed) smoothing of both candidate flows removes per-pixel vector noise without smearing motion boundaries. Logit smoothing was measured at ~1% and is off by default.
+
+### V4.5 Cost (median ms, 1280×720 → 1920×1080)
+GTX 1650: LS1 Balanced 0.76–0.97, LS2 V4 Balanced 1.14; Shader 256 0.45, LSFG 4 V4 synthesis 1.00 per generated frame.
+
+### V4.6 Telemetry
+Every `ApplySettings` now logs the decoded settings (scaling, sharpness, frame gen mode/multiplier/target, flow scale, sync, max frame latency, capture API, queue target, GPU, clip cursor) to `mod.log` and as a `# settings:` line in `telemetry.csv`.
+
+---
+
+## V3 — LS2 renewal, LSFG 4 artefacts, latency and pacing (measured)
+
+### V3.1 Measured environment (user machine)
+
+- `LosslessScaling.exe` has Windows `GpuPreference=1` (power saving) and runs on the **Intel Iris Xe** (LUID `0x10326`, verified with GPU engine counters); the GTX 1650 has no display output and was idle.
+- Profile "Padrão": LS1 Balanced, `LS1Sharpness=4` (strongest CNN preset), scale 1.5, LSFG3 X2 fixed, flow scale 100, `SyncMode=DEFAULT`, **`MaxFrameLatency=3`**, `CaptureApi=DXGI`, `QueueTarget=1`.
+
+### V3.2 GPU cost (median ms, 1280×720 → 1920×1080, `ls2_lsfg4_bench`)
+
+| Pass | Iris Xe | GTX 1650 |
+|---|---|---|
+| LS1 Balanced (147–149 + 146) | 1.15 | 0.97 |
+| LS2 Balanced (EdgeAA + LS1 CNN + reconstruct) | 1.94 | 1.10 |
+| LS2 Performance (EdgeAA + fused + reconstruct) | 1.53 | 0.70 |
+| LSFG 3.1 synthesis (256) / LSFG 4 synthesis + scene cut | 1.83 / 1.77 | 0.32 / 0.63 |
+
+Iris Xe timings vary run to run (iGPU power states shared with the CPU). The LSFG 3.1 CNN flow passes (257–302) dominate frame-generation cost and are untouched.
+
+### V3.3 LS2 renewal (objective, WARP vs 8×8-supersampled ground truth)
+
+Pipeline: `CS_LS2_EdgeAA` (input-resolution morphological AA with edge-end search) runs **before** LS1's CNN, so the detail network sees an anti-aliased image; `CS_LS2_Reconstruct` uses an edge-adaptive directional 4×4 kernel (stretched 2.5× along edges, flat areas early-exit to bilinear), hull-clamped, plus luma detail and LS1's exact colour recomposition. `Upscaler=bilinear` keeps the LS1-exact path (still bit-identical to 146 with extras off).
+
+| | staircase (edge wobble) | edge width | edge PSNR |
+|---|---|---|---|
+| ground truth | 0.053 px | 1.35 px | — |
+| bilinear | 0.259 px | 1.91 px | 18.58 dB |
+| LS1 (real shaders) | 0.281 px | 1.06 px | 17.01 dB |
+| **LS2 V3** | **0.154 px** | **1.16 px** | **19.08 dB** |
+
+### V3.4 LSFG 4 artefacts
+
+- Consistency penalty now compares low-passed endpoint patches and penalises only the **excess** error over the better candidate (relative), so texture and occlusions stay neutral. Synthetic pan with a wrong-but-preferred candidate: RMSE vs true mid-frame 0.220 (Shader 256) → **0.067**.
+- Scene-cut detector rebuilt on 16 coarse blocks + global luma statistics: the old 256-cell version fired on an 8 px pan over fine texture (false cut = visible hitch); now pans → no cut, unrelated frames → cut.
+
+### V3.5 Latency / pacing
+
+- HLSL bytecode cache (memory + `%LOCALAPPDATA%\LS2LSFG4\shadercache`): removes ~0.9 s of `D3DCompile` from every activation / device re-bind.
+- Telemetry (`telemetry.csv`, every 2 s): Present cadence (avg/p50/p95/p99/max, hitches), time blocked inside `Present`, GPU ms per LS frame (non-stalling timestamp queries), LS2/LSFG4 activity. `mod.log` records the adapter in use.
+- The mod's own added GPU cost is ≤ 0.8 ms/frame on the Iris Xe and ≤ 0.3 ms on the GTX 1650; the dominant latency terms are configuration: interpolation needs the next real frame (≈ 1 base frame = 33 ms at 30 fps), `MaxFrameLatency=3` allows up to 3 queued frames (≈ 50 ms at 60 Hz when GPU-bound), and `SyncMode=DEFAULT` adds up to one refresh.
+
+---
+
 ## V2 — LS2 / LSFG 4 as Separate Options (supersedes conflicting V1 text below)
 
 V2 was re-verified with REA (`rea-agents@6.7.0`, Ghidra 12.1.4) on `Lossless_ori.dll` (SHA-256 `626b196d…`) and `LosslessScaling.dll` (MVID `55e3bf6f…`, IL-only, **no strong-name signature**), plus `D3DDisassemble` of the shipped DXBC. Where the V1 pillars below disagree with this section, this section is authoritative.

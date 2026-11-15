@@ -1,5 +1,5 @@
 <#
-  Removes the LS2 / LSFG 4 mod (V2) from a Lossless Scaling folder.
+  Removes the LS2 / LSFG 4 mod from a Lossless Scaling folder.
 
   Default: restores the newest backup made by install.ps1 (e.g. the previous V1 proxy).
   -RestoreOriginal: puts the untouched engine back (Lossless_ori.dll -> Lossless.dll).

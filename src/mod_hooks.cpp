@@ -1,6 +1,7 @@
 #include "mod_hooks.h"
 
 #include "capture_opt.h"
+#include "telemetry.h"
 #include "ls2_pipeline.h"
 #include "lsfg4_pipeline.h"
 
@@ -14,6 +15,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lsmod {
@@ -60,6 +64,9 @@ using PFN_CreateSwapChainForHwnd = HRESULT(STDMETHODCALLTYPE*)(
 
 using PFN_Present = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, UINT, UINT);
+
+using PFN_ClipCursor = BOOL(WINAPI*)(const RECT*);
+PFN_ClipCursor              g_orig_ClipCursor              = nullptr;
 
 PFN_D3D11CreateDevice       g_orig_D3D11CreateDevice       = nullptr;
 PFN_CreateBuffer            g_orig_CreateBuffer            = nullptr;
@@ -203,6 +210,17 @@ void CallOrigDispatch(
     }
 }
 
+std::wstring ModDataDirectory() {
+    wchar_t buf[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LS2LSFG4_DATA_DIR", buf, MAX_PATH) > 0) {
+        return std::wstring(buf);
+    }
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH) > 0) {
+        return std::wstring(buf) + L"\\LS2LSFG4";
+    }
+    return L"";
+}
+
 void LogMessage(const wchar_t* level, const wchar_t* fmt, ...) {
     wchar_t body[1024]{};
     va_list args;
@@ -213,6 +231,29 @@ void LogMessage(const wchar_t* level, const wchar_t* fmt, ...) {
     wchar_t line[1152]{};
     _snwprintf_s(line, _TRUNCATE, L"[LS2/LSFG4][%ls] %ls\n", level ? level : L"INFO", body);
     OutputDebugStringW(line);
+
+    // Also append to <data dir>\\mod.log (infrequent messages only; capped at 1 MB).
+    static std::mutex log_mutex;
+    std::lock_guard lock(log_mutex);
+    const std::wstring dir = ModDataDirectory();
+    if (dir.empty()) return;
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring file = dir + L"\\mod.log";
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > (1u << 20)) {
+        DeleteFileW(file.c_str());
+    }
+    HANDLE h = CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char utf8[1400]{};
+        const int n = std::snprintf(utf8, 32, "%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8 + n, static_cast<int>(sizeof(utf8)) - n, nullptr, nullptr);
+        DWORD w = 0;
+        WriteFile(h, utf8, static_cast<DWORD>(std::strlen(utf8)), &w, nullptr);
+        CloseHandle(h);
+    }
 }
 
 std::array<uint8_t, 32> ComputeSha256(std::span<const uint8_t> bytes) {
@@ -336,13 +377,22 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     cfg.ls2_deringing = std::clamp(ReadIniFloat(ini, L"LS2", L"DeringingStrength", cfg.ls2_deringing), 0.0f, 1.0f);
     cfg.ls2_antialiasing = std::clamp(ReadIniFloat(ini, L"LS2", L"AntiAliasing", cfg.ls2_antialiasing), 0.0f, 1.0f);
     cfg.ls2_detail_strength = std::clamp(ReadIniFloat(ini, L"LS2", L"DetailStrength", cfg.ls2_detail_strength), 0.0f, 2.0f);
+    {
+        wchar_t up[32]{};
+        GetPrivateProfileStringW(L"LS2", L"Upscaler", L"edge", up, 32, ini);
+        cfg.ls2_upscale_mode = (_wcsicmp(up, L"bilinear") == 0 || _wcsicmp(up, L"ls1") == 0) ? 0u : 1u;
+    }
     cfg.force_min16f_nvidia = GetPrivateProfileIntW(L"LS2", L"ForceMin16FloatNvidia", 1, ini) != 0;
 
     cfg.lsfg4_mode = ReadPipelineMode(ini, L"LSFG4");
     cfg.lsfg4_consistency_weight = std::clamp(ReadIniFloat(ini, L"LSFG4", L"ConsistencyWeight", cfg.lsfg4_consistency_weight), 0.0f, 4.0f);
     cfg.lsfg4_scene_cut_threshold = std::clamp(ReadIniFloat(ini, L"LSFG4", L"SceneCutThreshold", cfg.lsfg4_scene_cut_threshold), 0.0f, 1.0f);
     cfg.lsfg4_occlusion_fallback = std::clamp(ReadIniFloat(ini, L"LSFG4", L"OcclusionFallback", cfg.lsfg4_occlusion_fallback), 0.0f, 1.0f);
+    cfg.lsfg4_logit_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"LogitSmoothing", cfg.lsfg4_logit_smoothing), 0.0f, 1.0f);
+    cfg.lsfg4_flow_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"FlowSmoothing", cfg.lsfg4_flow_smoothing), 0.0f, 1.0f);
 
+    cfg.telemetry_enabled = GetPrivateProfileIntW(L"Telemetry", L"Enable", 1, ini) != 0;
+    cfg.preserve_game_cursor_lock = GetPrivateProfileIntW(L"Cursor", L"PreserveGameLock", 1, ini) != 0;
     cfg.enable_capture_opt = GetPrivateProfileIntW(L"Capture", L"EnableSrvCache", 1, ini) != 0;
     cfg.enable_waitable_swapchain = GetPrivateProfileIntW(L"Capture", L"EnableWaitableSwapchain", 0, ini) != 0;
     cfg.max_frame_latency = static_cast<uint32_t>(
@@ -598,6 +648,7 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
         }
     }
 
+    Telemetry::Instance().Configure(config_.telemetry_enabled, ModDataDirectory());
     ls2_ = std::make_unique<LS2Pipeline>(config_);
     lsfg4_ = std::make_unique<LSFG4Pipeline>(config_);
     capture_ = std::make_unique<CaptureOptimizer>(config_);
@@ -673,6 +724,53 @@ void ModHooks::OnApplySettings(int scaling_type, int frame_generation_type) {
                scaling_type, frame_generation_type, bits, ls2 ? 1 : 0, lsfg4 ? 1 : 0);
 }
 
+void ModHooks::OnApplySettings(const ApplySettingsArgs& a) {
+    OnApplySettings(a.scaling_type, a.frame_generation_type);
+    wchar_t line[512];
+    _snwprintf_s(line, _TRUNCATE,
+                 L"settings: scaling=%d subtype=%d sharp=%d scale=%.2f | framegen=%d size=%d mode=%d mult=%.2f target=%.1f "
+                 L"flowscale=%d | sync=%d maxlatency=%d capture=%d queue=%d gpu=%d clipcursor=%d | LS2=%d LSFG4=%d",
+                 a.scaling_type, a.scaling_subtype, a.sharpness, a.scale_factor, a.frame_generation_type,
+                 a.frame_generation_size, a.frame_generation_mode, a.frame_generation_multiplier, a.frame_generation_target,
+                 a.flow_scale, a.sync_mode, a.max_frame_latency, a.capture_api, a.queue_target, a.gpu_id,
+                 a.clip_cursor ? 1 : 0, Ls2Active() ? 1 : 0, Lsfg4Active() ? 1 : 0);
+    LogMessage(L"INFO", L"%ls", line);
+    char utf8[512]{};
+    WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    Telemetry::Instance().NoteSettings(utf8);
+}
+
+bool IsGamePointCursorLock(const RECT& cur, const RECT& req, const RECT& vs) {
+    const LONG cw = cur.right - cur.left, ch = cur.bottom - cur.top;
+    const bool unclipped = cur.left <= vs.left && cur.top <= vs.top && cur.right >= vs.right && cur.bottom >= vs.bottom;
+    if (unclipped || cw <= 0 || ch <= 0) {
+        return false;
+    }
+    const bool point_lock = cw <= 16 && ch <= 16;
+    const bool inside = cur.left >= req.left && cur.top >= req.top && cur.right <= req.right && cur.bottom <= req.bottom;
+    return point_lock && inside;
+}
+
+namespace {
+
+BOOL WINAPI Hooked_ClipCursor(const RECT* rect) {
+    PFN_ClipCursor real = g_orig_ClipCursor ? g_orig_ClipCursor : &ClipCursor;
+    if (rect && ModHooks::Instance().Config().preserve_game_cursor_lock) {
+        RECT cur{};
+        if (GetClipCursor(&cur)) {
+            const RECT vs{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                          GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                          GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+            if (IsGamePointCursorLock(cur, *rect, vs)) {
+                return TRUE; // the game holds a point lock: do not replace it with the scaled rect
+            }
+        }
+    }
+    return real(rect);
+}
+
+} // namespace
+
 bool ModHooks::InstallModuleHooks(HMODULE target_module) {
     if (!target_module) {
         return false;
@@ -691,6 +789,11 @@ bool ModHooks::InstallModuleHooks(HMODULE target_module) {
         reinterpret_cast<void*>(&ModHooks::Hooked_D3D11CreateDevice),
         reinterpret_cast<void**>(&g_orig_D3D11CreateDevice));
     ok = ok || delay_ok;
+    const bool clip_ok = PatchIatEntry(target_module, "USER32.dll", "ClipCursor",
+                                       reinterpret_cast<void*>(&Hooked_ClipCursor),
+                                       reinterpret_cast<void**>(&g_orig_ClipCursor));
+    LogMessage(clip_ok ? L"INFO" : L"WARN", L"IAT hook Lossless.dll!ClipCursor (preserve game cursor lock) -> %ls",
+               clip_ok ? L"OK" : L"NOT FOUND");
     LogMessage(ok ? L"INFO" : L"WARN", L"%ls hook Lossless.dll!D3D11CreateDevice -> %ls",
                delay_ok ? L"Delay-IAT" : L"IAT",
                ok ? L"OK" : L"NOT FOUND");
@@ -706,6 +809,17 @@ bool ModHooks::AttachToDevice(ID3D11Device* device, ID3D11DeviceContext* context
     // invalidated here: caches are keyed per device and pipelines re-bind lazily to the device
     // of the context that actually dispatches.
     current_device_.store(device, std::memory_order_release);
+    {
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(device->QueryInterface(IID_IDXGIDevice, reinterpret_cast<void**>(dxgi.GetAddressOf()))) &&
+            SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && SUCCEEDED(adapter->GetDesc(&desc))) {
+            LogMessage(L"INFO", L"D3D11 device on adapter: %ls (vendor 0x%04X, %llu MB dedicated)", desc.Description,
+                       desc.VendorId, static_cast<unsigned long long>(desc.DedicatedVideoMemory >> 20));
+            Telemetry::Instance().SetAdapterDescription(desc.Description);
+        }
+    }
 
     void** dev_vtbl = *reinterpret_cast<void***>(device);
     PatchVtableSlot(dev_vtbl, kSlotDevCreateBuffer, reinterpret_cast<void*>(&Hooked_CreateBuffer),
@@ -812,6 +926,52 @@ void ModHooks::UnregisterDeviceState(ID3D11Device* device) {
     tracked_shaders_.clear();
 }
 
+namespace {
+
+// Compiled-bytecode cache. D3DCompile at O3 costs ~0.9 s for the five LS2/LSFG4 entry points;
+// without a cache that cost hit every scaling activation and every lazy re-bind to a new device
+// (on the render thread: a visible hitch). Key = SHA-256(source bytes, entry, flags, version).
+std::mutex g_blob_mutex;
+std::unordered_map<std::string, std::vector<uint8_t>> g_blob_cache;
+
+std::wstring ShaderCacheDir() {
+    wchar_t buf[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LS2LSFG4_DATA_DIR", buf, MAX_PATH) > 0) {
+        return std::wstring(buf) + L"\\shadercache";
+    }
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH) > 0) {
+        return std::wstring(buf) + L"\\LS2LSFG4\\shadercache";
+    }
+    return L"";
+}
+
+bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < (64LL << 20);
+    if (ok) {
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr) && read == out.size();
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+void WriteWholeFileAtomic(const std::wstring& path, const void* data, size_t size) {
+    const std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    const bool ok = WriteFile(h, data, static_cast<DWORD>(size), &written, nullptr) && written == size;
+    CloseHandle(h);
+    if (ok) MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    else DeleteFileW(tmp.c_str());
+}
+
+} // namespace
+
 HRESULT ModHooks::CompileComputeShaderFromFile(
     ID3D11Device* device,
     const wchar_t* file_path,
@@ -821,36 +981,80 @@ HRESULT ModHooks::CompileComputeShaderFromFile(
     if (!device || !file_path || !entry_point || !out_shader) {
         return E_INVALIDARG;
     }
-
-    Microsoft::WRL::ComPtr<ID3DBlob> code;
-    Microsoft::WRL::ComPtr<ID3DBlob> errors;
     const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
-    HRESULT hr = D3DCompileFromFile(
-        file_path,
-        defines,
-        D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        entry_point,
-        "cs_5_0",
-        flags,
-        0,
-        code.GetAddressOf(),
-        errors.GetAddressOf());
 
+    auto create = [&](const void* code, size_t size) -> HRESULT {
+        ScopedFlag guard(t_in_internal_d3d);
+        if (g_orig_CreateComputeShader) {
+            return g_orig_CreateComputeShader(device, code, size, nullptr, out_shader);
+        }
+        return device->CreateComputeShader(code, size, nullptr, out_shader);
+    };
+
+    std::vector<uint8_t> source;
+    if (defines != nullptr || !ReadWholeFile(file_path, source)) {
+        // Uncacheable request (or unreadable file): plain compile.
+        Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
+        const HRESULT hr = D3DCompileFromFile(file_path, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry_point,
+                                              "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
+        if (FAILED(hr)) {
+            if (errors && errors->GetBufferPointer()) {
+                LogMessage(L"ERR", L"HLSL compile failed (%S): %S", entry_point,
+                           static_cast<const char*>(errors->GetBufferPointer()));
+            }
+            return hr;
+        }
+        return create(code->GetBufferPointer(), code->GetBufferSize());
+    }
+
+    std::vector<uint8_t> keyed(source);
+    const std::string suffix = std::string("|") + entry_point + "|cs_5_0|" + std::to_string(flags) + "|lsmod-cache-v1";
+    keyed.insert(keyed.end(), suffix.begin(), suffix.end());
+    const std::string key = Sha256ToHex(ComputeSha256(keyed));
+
+    {
+        std::lock_guard lock(g_blob_mutex);
+        auto it = g_blob_cache.find(key);
+        if (it != g_blob_cache.end()) {
+            return create(it->second.data(), it->second.size());
+        }
+    }
+
+    const std::wstring dir = ShaderCacheDir();
+    const std::wstring cso = dir.empty() ? L"" : dir + L"\\" + std::wstring(key.begin(), key.end()) + L".cso";
+    std::vector<uint8_t> blob;
+    if (!cso.empty() && ReadWholeFile(cso, blob) && IsValidDxbcHeader(blob)) {
+        const HRESULT hr = create(blob.data(), blob.size());
+        if (SUCCEEDED(hr)) {
+            std::lock_guard lock(g_blob_mutex);
+            g_blob_cache[key] = std::move(blob);
+            return hr;
+        }
+    }
+
+    char narrow_path[MAX_PATH * 2]{};
+    WideCharToMultiByte(CP_ACP, 0, file_path, -1, narrow_path, sizeof(narrow_path), nullptr, nullptr);
+    Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
+    const HRESULT hr = D3DCompile(source.data(), source.size(), narrow_path, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                  entry_point, "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
     if (FAILED(hr)) {
         if (errors && errors->GetBufferPointer()) {
-            LogMessage(L"ERR", L"HLSL compile failed (%S): %S",
-                       entry_point, static_cast<const char*>(errors->GetBufferPointer()));
+            LogMessage(L"ERR", L"HLSL compile failed (%S): %S", entry_point,
+                       static_cast<const char*>(errors->GetBufferPointer()));
         }
         return hr;
     }
-
-    ScopedFlag guard(t_in_internal_d3d);
-    if (g_orig_CreateComputeShader) {
-        return g_orig_CreateComputeShader(
-            device, code->GetBufferPointer(), code->GetBufferSize(), nullptr, out_shader);
+    const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
+    std::vector<uint8_t> compiled(bytes, bytes + code->GetBufferSize());
+    if (!cso.empty()) {
+        CreateDirectoryW(dir.substr(0, dir.find_last_of(L'\\')).c_str(), nullptr);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        WriteWholeFileAtomic(cso, compiled.data(), compiled.size());
     }
-    return device->CreateComputeShader(
-        code->GetBufferPointer(), code->GetBufferSize(), nullptr, out_shader);
+    const HRESULT created = create(compiled.data(), compiled.size());
+    std::lock_guard lock(g_blob_mutex);
+    g_blob_cache[key] = std::move(compiled);
+    return created;
 }
 
 HRESULT WINAPI ModHooks::Hooked_D3D11CreateDevice(
@@ -986,6 +1190,7 @@ void STDMETHODCALLTYPE ModHooks::Hooked_Dispatch(
     UINT ThreadGroupCountZ) {
     if (!t_in_internal_d3d && self) {
         g_render_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        Telemetry::Instance().OnDispatch(self);
 
         ID3D11ComputeShader* bound_cs = nullptr;
         {
@@ -1064,7 +1269,23 @@ HRESULT STDMETHODCALLTYPE ModHooks::Hooked_Present(
     if (hooks.capture_ && hooks.config_.enable_waitable_swapchain) {
         hooks.capture_->WaitOnSwapChainLatency(self, 8);
     }
-    return g_orig_Present ? g_orig_Present(self, SyncInterval, Flags) : E_FAIL;
+    Telemetry& tel = Telemetry::Instance();
+    if (!tel.Enabled()) {
+        return g_orig_Present ? g_orig_Present(self, SyncInterval, Flags) : E_FAIL;
+    }
+    {
+        std::shared_lock lock(hooks.reassert_mutex_);
+        tel.BeforePresent(hooks.hooked_context_.Get());
+    }
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    const HRESULT hr = g_orig_Present ? g_orig_Present(self, SyncInterval, Flags) : E_FAIL;
+    QueryPerformanceCounter(&t1);
+    tel.SetCounters(hooks.ls2_ ? hooks.ls2_->ReconstructCount() : 0,
+                    hooks.lsfg4_ ? hooks.lsfg4_->SynthesisDispatchCount() : 0,
+                    hooks.ActiveVariantBits());
+    tel.AfterPresent(t0.QuadPart, t1.QuadPart);
+    return hr;
 }
 
 } // namespace lsmod

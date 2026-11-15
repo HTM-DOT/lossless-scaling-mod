@@ -1,5 +1,7 @@
 #pragma once
 
+#include <windows.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -109,10 +111,10 @@ static_assert(sizeof(LS1_CB) == 48, "LS1_CB must match 0x30 bytes in 0x18001dd80
 struct alignas(16) LS2ParamsCB {
     float Sharpness;         // Extra contrast-adaptive sharpening on top of LS1 detail [0..1] (default 0)
     float DeringingStrength; // Clamp final luma to the local 2x2 input hull [0..1]
-    float AntiAliasing;      // Edge-tangent (morphological) AA strength [0..1]
+    float AntiAliasing;      // Input-resolution morphological AA strength (CS_LS2_EdgeAA) [0..1]
     float DetailStrength;    // Gain applied to the luma detail residual [0..2]
     float HdrPeakScale;      // 1.0 SDR
-    float Pad0;
+    float UpscaleMode;       // 0 = LS1-exact bilinear base, 1 = edge-adaptive directional base
     float Pad1;
     float Pad2;
 };
@@ -139,9 +141,13 @@ struct alignas(16) LSFG4ParamsCB {
     float ConsistencyWeight;  // Penalise candidate flows whose t0/t1 endpoints disagree (0 = bit-faithful to Shader 256)
     float SceneCutThreshold;  // Mean block colour difference that marks a scene cut / camera teleport
     float OcclusionFallback;  // Blend toward nearest real frame where BOTH candidate flows are inconsistent [0..1]
+    float LogitSmoothing;     // Spatial smoothing of candidate confidence [0..1]
+    float FlowSmoothing;      // Edge-preserving (bilateral) smoothing of the flow vectors [0..1]
     float Pad0;
+    float Pad1;
+    float Pad2;
 };
-static_assert(sizeof(LSFG4ParamsCB) == 16, "LSFG4ParamsCB must be 16 bytes");
+static_assert(sizeof(LSFG4ParamsCB) == 32, "LSFG4ParamsCB must be 32 bytes");
 
 enum class ShaderRole : uint8_t {
     Unknown = 0,
@@ -196,14 +202,19 @@ struct ModConfig {
 
     Ls2DetailSource ls2_detail_source = Ls2DetailSource::Auto;
     float ls2_sharpness = 0.0f;
-    float ls2_deringing = 0.85f;
-    float ls2_antialiasing = 0.60f;
-    float ls2_detail_strength = 1.0f;
+    float ls2_deringing = 0.90f;
+    float ls2_antialiasing = 0.80f;
+    float ls2_detail_strength = 0.30f;
+    uint32_t ls2_upscale_mode = 1; // 0 = LS1 bilinear base, 1 = edge-adaptive
 
     float lsfg4_consistency_weight = 1.0f;
     float lsfg4_scene_cut_threshold = 0.30f;
     float lsfg4_occlusion_fallback = 0.0f;
+    float lsfg4_logit_smoothing = 0.0f; // measured: ~1% gain for 16 extra samples; flow smoothing does the work
+    float lsfg4_flow_smoothing = 1.0f;
 
+    bool telemetry_enabled = true;
+    bool preserve_game_cursor_lock = true; // keep a game's point lock (right-drag camera) when LS ClipCursor is on
     std::wstring shader_directory;
 
     bool Ls2Possible() const { return ls2_mode != PipelineMode::Off; }
@@ -268,5 +279,13 @@ const KnownShaderEntry* ClassifyDxbcShader(std::span<const uint8_t> bytecode);
 bool IsValidDxbcHeader(std::span<const uint8_t> bytecode);
 ModConfig LoadModConfigFromIni(std::wstring_view ini_path);
 void LogMessage(const wchar_t* level, const wchar_t* fmt, ...);
+// %LOCALAPPDATA%\LS2LSFG4 (or LS2LSFG4_DATA_DIR): logs, telemetry, shader cache.
+std::wstring ModDataDirectory();
+
+// Lossless_ori.dll's cursor thread (FUN_18002cc70, REA/Ghidra) re-applies ClipCursor(&scaled_rect)
+// every 100 ms when "Clip Cursor" is enabled, overwriting a game's own cursor lock (e.g. the 1x1
+// clip used while holding the right mouse button to rotate the camera). Returns true when the
+// current clip is such a point lock lying inside the rect Lossless Scaling wants to apply.
+bool IsGamePointCursorLock(const RECT& current_clip, const RECT& requested_clip, const RECT& virtual_screen);
 
 } // namespace lsmod

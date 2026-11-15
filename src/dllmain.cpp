@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -134,9 +135,31 @@ void* ResolveLosslessExport(uint32_t index) {
 // (frameGenerationType) arguments, before the call is forwarded unchanged to Lossless_ori.dll.
 // Lossless_ori.dll!ApplySettings (0x18002be80, REA/Ghidra) only stores these into globals
 // (DAT_1800505c0 / DAT_180050578), so choosing the LS2/LSFG4 variant here is race-free.
-extern "C" void LsModPreApplySettings(int scaling_type, int frame_generation_type) {
+// regs = saved rcx, rdx, r8, r9 (args 1..4); entry_rsp = caller's stack at entry, so argument n
+// (n >= 5) lives at entry_rsp[n]. Only read here; the call is forwarded byte-for-byte.
+extern "C" void LsModPreApplySettings(const uint64_t* regs, const uint64_t* entry_rsp) {
     EnsureModInitialized();
-    lsmod::ModHooks::Instance().OnApplySettings(scaling_type, frame_generation_type);
+    lsmod::ApplySettingsArgs a{};
+    auto i32 = [](uint64_t v) { return static_cast<int32_t>(v & 0xFFFFFFFFu); };
+    auto f32 = [](uint64_t v) { float f; const uint32_t bits = static_cast<uint32_t>(v); std::memcpy(&f, &bits, 4); return f; };
+    a.scaling_mode = i32(regs[0]);
+    a.scaling_type = i32(regs[2]);
+    a.scaling_subtype = i32(regs[3]);
+    a.scale_factor = f32(entry_rsp[5]);
+    a.sharpness = i32(entry_rsp[7]);
+    a.frame_generation_type = i32(entry_rsp[9]);
+    a.frame_generation_size = i32(entry_rsp[10]);
+    a.frame_generation_mode = i32(entry_rsp[11]);
+    a.frame_generation_multiplier = f32(entry_rsp[12]);
+    a.frame_generation_target = f32(entry_rsp[13]);
+    a.flow_scale = i32(entry_rsp[14]);
+    a.clip_cursor = i32(entry_rsp[15]) != 0;
+    a.sync_mode = i32(entry_rsp[19]);
+    a.max_frame_latency = i32(entry_rsp[20]);
+    a.capture_api = i32(entry_rsp[23]);
+    a.queue_target = i32(entry_rsp[24]);
+    a.gpu_id = i32(entry_rsp[26]);
+    lsmod::ModHooks::Instance().OnApplySettings(a);
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -210,8 +233,8 @@ __asm__(
     "    movdqa xmmword ptr [rsp + 80], xmm1\n"
     "    movdqa xmmword ptr [rsp + 96], xmm2\n"
     "    movdqa xmmword ptr [rsp + 112], xmm3\n"
-    "    mov ecx, r8d\n"
-    "    mov edx, dword ptr [rsp + 208]\n"
+    "    lea rcx, [rsp + 32]\n"
+    "    lea rdx, [rsp + 136]\n"
     "    call LsModPreApplySettings\n"
     "    movdqa xmm3, xmmword ptr [rsp + 112]\n"
     "    movdqa xmm2, xmmword ptr [rsp + 96]\n"

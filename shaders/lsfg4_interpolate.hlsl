@@ -44,7 +44,9 @@ cbuffer LSFG4ParamsCB : register(b1)
     float ConsistencyWeight;
     float SceneCutThreshold;
     float OcclusionFallback;
-    float _Pad4;
+    float LogitSmoothing;     // 0..1: average confidence with 4 neighbours (stable candidate choice)
+    float FlowSmoothing;      // 0..1: bilateral smoothing of flow vectors (noisy fast motion)
+    float3 _Pad5;
 };
 
 SamplerState Sampler  : register(s0);
@@ -68,6 +70,36 @@ float PerceptualLuma(float3 rgb)
     return dot(c, float3(0.299f, 0.587f, 0.114f));
 }
 
+// Edge-preserving flow smoothing: neighbours (4 px away, 8 taps; tuned on the racing test) are averaged only where their
+// vector is close to the centre one, so per-pixel noise in fast motion is removed while motion
+// boundaries (car vs road, HUD vs world) keep their sharp transition.
+float4 BilateralFlow(Texture2D<float4> tex, float2 uv, float4 center, float2 dim)
+{
+    const float2 o = 4.0f / dim;
+    const float2 offs[8] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+                            float2(0.7f, 0.7f), float2(-0.7f, 0.7f), float2(0.7f, -0.7f), float2(-0.7f, -0.7f)};
+    float4 acc = center;
+    float wsum = 1.0f;
+    const float scale = 1.0f / (1.0f + 0.25f * length(center.xy)); // tolerance grows with speed
+    [unroll]
+    for (int i = 0; i < 8; ++i)
+    {
+        const float4 f = tex.SampleLevel(Sampler1, uv + offs[i] * o, 0.0f) * ResolutionInvScale;
+        const float4 d = f - center;
+        const float w = exp(-dot(d, d) * scale * scale * 0.5f);
+        acc += f * w;
+        wsum += w;
+    }
+    return lerp(center, acc / wsum, saturate(FlowSmoothing));
+}
+
+// Low-passed luma around an endpoint: two bilinear taps half a pixel away on a diagonal.
+float PatchLuma(Texture2D<float4> tex, float2 uv, float2 h)
+{
+    return 0.5f * (PerceptualLuma(tex.SampleLevel(Sampler, uv + h, 0.0f).rgb) +
+                   PerceptualLuma(tex.SampleLevel(Sampler, uv - h, 0.0f).rgb));
+}
+
 [numthreads(16, 16, 1)]
 void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
 {
@@ -81,8 +113,13 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
     const float2 uv = pix / dim;
 
     // --- Exact Shader 256 sampling -----------------------------------------------------
-    const float4 fA = FlowATex.SampleLevel(Sampler1, uv, 0.0f) * ResolutionInvScale;
-    const float4 fB = FlowBTex.SampleLevel(Sampler1, uv, 0.0f) * ResolutionInvScale;
+    float4 fA = FlowATex.SampleLevel(Sampler1, uv, 0.0f) * ResolutionInvScale;
+    float4 fB = FlowBTex.SampleLevel(Sampler1, uv, 0.0f) * ResolutionInvScale;
+    if (FlowSmoothing > 0.0f)
+    {
+        fA = BilateralFlow(FlowATex, uv, fA, dim);
+        fB = BilateralFlow(FlowBTex, uv, fB, dim);
+    }
 
     const float2 uvA0 = (pix + fA.xy * (2.0f * ts)) / dim;   // candidate A into frame 0
     const float2 uvB0 = (pix + fB.xy * (2.0f * ts)) / dim;   // candidate B into frame 0
@@ -94,20 +131,51 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
     logits.z = LogitsTex.SampleLevel(Sampler, uvB0, 0.0f).z;
     logits.y = LogitsTex.SampleLevel(Sampler, uvA1, 0.0f).y;
     logits.w = LogitsTex.SampleLevel(Sampler, uvB1, 0.0f).w;
+    if (LogitSmoothing > 0.0f)
+    {
+        // Noisy flow at high speed makes the per-pixel candidate choice flip between neighbours
+        // (speckles / torn patches). Blending each logit with its 4 neighbours (1.5 px away, at
+        // the same warped positions) keeps the choice spatially coherent.
+        const float2 o = 1.5f / dim;
+        float4 nb;
+        nb.x = LogitsTex.SampleLevel(Sampler, uvA0 + float2(o.x, 0), 0.0f).x + LogitsTex.SampleLevel(Sampler, uvA0 - float2(o.x, 0), 0.0f).x +
+               LogitsTex.SampleLevel(Sampler, uvA0 + float2(0, o.y), 0.0f).x + LogitsTex.SampleLevel(Sampler, uvA0 - float2(0, o.y), 0.0f).x;
+        nb.y = LogitsTex.SampleLevel(Sampler, uvA1 + float2(o.x, 0), 0.0f).y + LogitsTex.SampleLevel(Sampler, uvA1 - float2(o.x, 0), 0.0f).y +
+               LogitsTex.SampleLevel(Sampler, uvA1 + float2(0, o.y), 0.0f).y + LogitsTex.SampleLevel(Sampler, uvA1 - float2(0, o.y), 0.0f).y;
+        nb.z = LogitsTex.SampleLevel(Sampler, uvB0 + float2(o.x, 0), 0.0f).z + LogitsTex.SampleLevel(Sampler, uvB0 - float2(o.x, 0), 0.0f).z +
+               LogitsTex.SampleLevel(Sampler, uvB0 + float2(0, o.y), 0.0f).z + LogitsTex.SampleLevel(Sampler, uvB0 - float2(0, o.y), 0.0f).z;
+        nb.w = LogitsTex.SampleLevel(Sampler, uvB1 + float2(o.x, 0), 0.0f).w + LogitsTex.SampleLevel(Sampler, uvB1 - float2(o.x, 0), 0.0f).w +
+               LogitsTex.SampleLevel(Sampler, uvB1 + float2(0, o.y), 0.0f).w + LogitsTex.SampleLevel(Sampler, uvB1 - float2(0, o.y), 0.0f).w;
+        logits = lerp(logits, 0.5f * logits + 0.125f * nb, saturate(LogitSmoothing));
+    }
 
     const float4 cA0 = Frame0Tex.SampleLevel(Sampler, uvA0, 0.0f);
     const float4 cB0 = Frame0Tex.SampleLevel(Sampler, uvB0, 0.0f);
     const float4 cA1 = Frame1Tex.SampleLevel(Sampler, uvA1, 0.0f);
     const float4 cB1 = Frame1Tex.SampleLevel(Sampler, uvB1, 0.0f);
 
-    // --- LSFG 4: bidirectional endpoint consistency ---------------------------------------
-    const float errA = abs(PerceptualLuma(cA0.rgb) - PerceptualLuma(cA1.rgb));
-    const float errB = abs(PerceptualLuma(cB0.rgb) - PerceptualLuma(cB1.rgb));
+    // --- LSFG 4: bidirectional endpoint consistency (area-based) --------------------------
+    // Each endpoint is summarised by a low-passed patch (centre + two bilinear taps half a pixel
+    // away on a diagonal, i.e. a ~4x4 texel footprint) instead of a single sample, and the
+    // mismatch is normalised by local contrast. Single-sample comparisons are noisy on fine
+    // texture and made the candidate choice flicker pixel-to-pixel (small shimmering artefacts).
+    float errA = 0.0f, errB = 0.0f;
     if (ConsistencyWeight > 0.0f)
     {
-        // A luma mismatch of 0.1 lowers a candidate's logit by 1.6 * weight (~5x less likely).
-        const float k = 16.0f * ConsistencyWeight;
-        logits -= float4(errA, errA, errB, errB) * k;
+        const float2 h = 0.5f / dim;
+        const float pA0 = (PerceptualLuma(cA0.rgb) + PatchLuma(Frame0Tex, uvA0, h)) * 0.5f;
+        const float pA1 = (PerceptualLuma(cA1.rgb) + PatchLuma(Frame1Tex, uvA1, h)) * 0.5f;
+        const float pB0 = (PerceptualLuma(cB0.rgb) + PatchLuma(Frame0Tex, uvB0, h)) * 0.5f;
+        const float pB1 = (PerceptualLuma(cB1.rgb) + PatchLuma(Frame1Tex, uvB1, h)) * 0.5f;
+        errA = abs(pA0 - pA1);
+        errB = abs(pB0 - pB1);
+        // Relative test: only the EXCESS error over the better candidate is penalised, scaled by
+        // that best error, so textured areas (where both endpoints differ a little) stay neutral
+        // while a candidate whose endpoints clearly disagree loses to the consistent one.
+        const float best = min(errA, errB);
+        const float norm = 1.0f / (0.03f + best);
+        const float2 excess = float2(errA - best, errB - best) * norm * (2.0f * ConsistencyWeight);
+        logits -= min(float4(excess.x, excess.x, excess.y, excess.y), 6.0f);
         // Keep exp2 well-conditioned after the shift (softmax is shift-invariant).
         logits -= max(max(logits.x, logits.y), max(logits.z, logits.w));
     }
@@ -130,7 +198,7 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
     const bool nearFrame0 = ts < 0.5f;
     if (OcclusionFallback > 0.0f)
     {
-        const float bothBad = smoothstep(0.12f, 0.30f, min(errA, errB));
+        const float bothBad = (ConsistencyWeight > 0.0f) ? smoothstep(0.12f, 0.30f, min(errA, errB)) : 0.0f;
         if (bothBad > 0.0f)
         {
             const float4 nearest = nearFrame0 ? Frame0Tex.SampleLevel(Sampler, uv, 0.0f)
@@ -149,17 +217,20 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
 }
 
 // -----------------------------------------------------------------------------
-// Scene-cut / teleport detector: one 16x16 thread group compares 256 block means of the
-// two real frames (each block mean = 16 point loads, so no sampler state is needed).
-// Block means are robust to camera pans (content moves but block colour statistics stay
-// similar), while a cut, respawn or menu switch changes most blocks at once.
+// Scene-cut / teleport detector (one 16x16 thread group, Loads only, no sampler state).
+// Each thread averages 16 point loads of its 1/16 x 1/16 cell; cells are then merged into
+// 16 COARSE blocks (a 4x4 grid of the frame). Coarse blocks are what makes it robust: a camera
+// pan over fine texture changes small-cell means a lot (a false cut = a visible hitch), but
+// leaves quarter-frame colour statistics almost unchanged; a real cut, respawn or menu switch
+// changes nearly all of them, together with the global luma mean / spread.
 // -----------------------------------------------------------------------------
 RWBuffer<float> OutSceneCut : register(u0);
 
-groupshared float s_diff[256];
-groupshared float s_changed[256];
+groupshared float3 s_cell0[256];
+groupshared float3 s_cell1[256];
+groupshared float s_blockDiff[16];
 
-float3 BlockMean(Texture2D<float4> tex, uint2 cell, uint2 dim)
+float3 CellMean(Texture2D<float4> tex, uint2 cell, uint2 dim)
 {
     float3 acc = 0.0f;
     [unroll]
@@ -177,6 +248,14 @@ float3 BlockMean(Texture2D<float4> tex, uint2 cell, uint2 dim)
     return (HdrSupport != 0u) ? acc / (1.0f + acc) : acc;
 }
 
+float ColorDistance(float3 a, float3 b)
+{
+    const float3 d = a - b;
+    const float dy = dot(d, float3(0.299f, 0.587f, 0.114f));
+    const float dc = length(float2(d.r - d.g, d.b - d.g)) * 0.5f;
+    return abs(dy) + dc;
+}
+
 [numthreads(16, 16, 1)]
 void CS_LSFG4_SceneCut(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex)
 {
@@ -184,31 +263,56 @@ void CS_LSFG4_SceneCut(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex)
     Frame0Tex.GetDimensions(dim.x, dim.y);
     dim = max(dim, uint2(1, 1));
 
-    const float3 m0 = BlockMean(Frame0Tex, gtid.xy, dim);
-    const float3 m1 = BlockMean(Frame1Tex, gtid.xy, dim);
-    const float3 d = abs(m0 - m1);
-    const float diff = dot(d, float3(0.299f, 0.587f, 0.114f)) + 0.5f * (abs(d.r - d.g) + abs(d.b - d.g));
-
-    s_diff[gidx] = diff;
-    s_changed[gidx] = (diff > 0.5f * SceneCutThreshold) ? 1.0f : 0.0f;
+    s_cell0[gidx] = CellMean(Frame0Tex, gtid.xy, dim);
+    s_cell1[gidx] = CellMean(Frame1Tex, gtid.xy, dim);
     GroupMemoryBarrierWithGroupSync();
 
-    [unroll]
-    for (uint stride = 128; stride > 0; stride >>= 1)
+    if (gidx < 16)
     {
-        if (gidx < stride)
+        const uint bx = gidx & 3u, by = gidx >> 2;
+        float3 m0 = 0.0f, m1 = 0.0f;
+        [unroll]
+        for (uint j = 0; j < 4; ++j)
         {
-            s_diff[gidx] += s_diff[gidx + stride];
-            s_changed[gidx] += s_changed[gidx + stride];
+            [unroll]
+            for (uint i = 0; i < 4; ++i)
+            {
+                const uint c = (by * 4u + j) * 16u + (bx * 4u + i);
+                m0 += s_cell0[c];
+                m1 += s_cell1[c];
+            }
         }
-        GroupMemoryBarrierWithGroupSync();
+        s_blockDiff[gidx] = ColorDistance(m0 / 16.0f, m1 / 16.0f);
     }
+    GroupMemoryBarrierWithGroupSync();
 
     if (gidx == 0)
     {
-        const float meanDiff = s_diff[0] / 256.0f;
-        const float changedFrac = s_changed[0] / 256.0f;
-        const bool cut = (SceneCutThreshold > 0.0f) && (meanDiff > SceneCutThreshold) && (changedFrac > 0.6f);
+        float meanDiff = 0.0f;
+        float changed = 0.0f;
+        [unroll]
+        for (uint b = 0; b < 16; ++b)
+        {
+            meanDiff += s_blockDiff[b];
+            changed += (s_blockDiff[b] > 0.5f * SceneCutThreshold) ? 1.0f : 0.0f;
+        }
+        meanDiff /= 16.0f;
+
+        // Global luma mean / spread over all 256 cells.
+        float mu0 = 0.0f, mu1 = 0.0f, sq0 = 0.0f, sq1 = 0.0f;
+        for (uint k = 0; k < 256; ++k)
+        {
+            const float y0 = dot(s_cell0[k], float3(0.299f, 0.587f, 0.114f));
+            const float y1 = dot(s_cell1[k], float3(0.299f, 0.587f, 0.114f));
+            mu0 += y0; mu1 += y1; sq0 += y0 * y0; sq1 += y1 * y1;
+        }
+        mu0 /= 256.0f; mu1 /= 256.0f;
+        const float sd0 = sqrt(max(sq0 / 256.0f - mu0 * mu0, 0.0f));
+        const float sd1 = sqrt(max(sq1 / 256.0f - mu1 * mu1, 0.0f));
+        const float globalDiff = abs(mu0 - mu1) + abs(sd0 - sd1);
+
+        const bool cut = (SceneCutThreshold > 0.0f) && (meanDiff > SceneCutThreshold) && (changed >= 12.0f) &&
+                         (globalDiff > 0.5f * SceneCutThreshold);
         OutSceneCut[0] = cut ? 1.0f : 0.0f;
     }
 }

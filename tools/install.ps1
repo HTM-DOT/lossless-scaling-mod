@@ -1,5 +1,5 @@
 <#
-  Installs the LS2 / LSFG 4 mod (V2) into a Lossless Scaling 3.2.2.0 folder.
+  Installs the LS2 / LSFG 4 mod into a Lossless Scaling 3.2.2.0 folder.
 
   - Refuses to run while LosslessScaling.exe is open.
   - Backs up every file it replaces into <LsDir>\ls2_lsfg4_backup\<timestamp>\.
@@ -89,5 +89,5 @@ if (-not (Test-Path -LiteralPath $check.runtimeOptions.configProperties.STARTUP_
     Copy-Item -LiteralPath (Join-Path $backup 'LosslessScaling.runtimeconfig.json') -Destination $rcPath -Force
     throw 'runtimeconfig verification failed; original restored.'
 }
-Write-Host 'Installed LS2 / LSFG 4 (V2). Pick "LS2" / "LSFG 4" at the top of the lists in each profile.'
+Write-Host 'Installed the LS2 / LSFG 4 mod. Pick "LS2" / "LSFG 4" at the top of the lists in each profile.'
 Write-Host "To undo: powershell -ExecutionPolicy Bypass -File `"$PSScriptRoot\uninstall.ps1`""

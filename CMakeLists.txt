@@ -15,6 +15,7 @@ add_library(ls2_lsfg4_core STATIC
     src/ls2_pipeline.cpp
     src/lsfg4_pipeline.cpp
     src/capture_opt.cpp
+    src/telemetry.cpp
 )
 
 target_include_directories(ls2_lsfg4_core PUBLIC
@@ -88,6 +89,14 @@ add_custom_command(TARGET ls2_lsfg4_mod POST_BUILD
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders
         ${CMAKE_BINARY_DIR}/dist/shaders
 )
+
+# GPU cost benchmark on every hardware adapter (real Lossless_ori.dll DXBC + mod HLSL).
+add_executable(ls2_lsfg4_bench tools/bench/bench.cpp)
+target_compile_definitions(ls2_lsfg4_bench PRIVATE UNICODE _UNICODE)
+target_link_libraries(ls2_lsfg4_bench PRIVATE d3d11 dxgi d3dcompiler)
+if(NOT MSVC)
+    target_link_options(ls2_lsfg4_bench PRIVATE -static -municode)
+endif()
 
 # Unit & D3D11 WARP headless verification suite
 enable_testing()

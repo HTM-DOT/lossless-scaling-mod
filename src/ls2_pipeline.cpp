@@ -39,18 +39,21 @@ bool LS2Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
     device_ = device;
 
     const std::wstring hlsl_path = shader_dir_ + L"\\ls2_upscale.hlsl";
-    HRESULT hr = ModHooks::CompileComputeShaderFromFile(
-        device, hlsl_path.c_str(), "CS_LS2_FusedDetail", nullptr, cs_fused_detail_.GetAddressOf());
-    if (FAILED(hr)) {
-        LogMessage(L"WARN", L"LS2: failed compiling CS_LS2_FusedDetail (0x%08X); LS1 fallback.", hr);
-        return false;
-    }
-    hr = ModHooks::CompileComputeShaderFromFile(
-        device, hlsl_path.c_str(), "CS_LS2_Reconstruct", nullptr, cs_reconstruct_.GetAddressOf());
-    if (FAILED(hr)) {
-        LogMessage(L"WARN", L"LS2: failed compiling CS_LS2_Reconstruct (0x%08X); LS1 fallback.", hr);
-        cs_fused_detail_.Reset();
-        return false;
+    struct Entry { const char* name; Microsoft::WRL::ComPtr<ID3D11ComputeShader>* cs; };
+    const Entry entries[] = {
+        {"CS_LS2_EdgeAA", &cs_edge_aa_},
+        {"CS_LS2_FusedDetail", &cs_fused_detail_},
+        {"CS_LS2_Reconstruct", &cs_reconstruct_},
+    };
+    for (const Entry& e : entries) {
+        const HRESULT hr = ModHooks::CompileComputeShaderFromFile(device, hlsl_path.c_str(), e.name, nullptr,
+                                                                  e.cs->GetAddressOf());
+        if (FAILED(hr)) {
+            LogMessage(L"WARN", L"LS2: failed compiling %S (0x%08X); LS1 fallback.", e.name, hr);
+            ShutdownUnlocked();
+            device_ = device;
+            return false;
+        }
     }
 
     D3D11_BUFFER_DESC params_desc{};
@@ -71,7 +74,7 @@ bool LS2Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
     device->CreateSamplerState(&samp, linear_clamp_sampler_.GetAddressOf());
 
     shaders_compiled_ = true;
-    LogMessage(L"INFO", L"LS2: fused detail + LS1-exact reconstruction (AA/deringing) ready.");
+    LogMessage(L"INFO", L"LS2: input AA + detail + edge-adaptive reconstruction ready.");
     return true;
 }
 
@@ -109,6 +112,7 @@ bool LS2Pipeline::EnsureResourcesUnlocked(ID3D11Device* device, uint32_t in_widt
     return true;
 }
 
+// Releases only the fused-residual texture (the AA texture has its own lifetime).
 void LS2Pipeline::ResetResourcesUnlocked() {
     residual_srv_.Reset();
     residual_uav_.Reset();
@@ -118,10 +122,22 @@ void LS2Pipeline::ResetResourcesUnlocked() {
     has_fresh_residual_ = false;
 }
 
+void LS2Pipeline::ResetAaResourcesUnlocked() {
+    aa_srv_.Reset();
+    aa_uav_.Reset();
+    aa_tex_.Reset();
+    aa_w_ = 0;
+    aa_h_ = 0;
+    aa_fmt_ = DXGI_FORMAT_UNKNOWN;
+    frame_aa_ran_ = false;
+}
+
 void LS2Pipeline::ShutdownUnlocked() {
     ResetResourcesUnlocked();
+    ResetAaResourcesUnlocked();
     params_cb_.Reset();
     linear_clamp_sampler_.Reset();
+    cs_edge_aa_.Reset();
     cs_reconstruct_.Reset();
     cs_fused_detail_.Reset();
     device_.Reset();
@@ -131,6 +147,7 @@ void LS2Pipeline::ShutdownUnlocked() {
 void LS2Pipeline::OnResize() {
     std::lock_guard lock(mutex_);
     ResetResourcesUnlocked();
+    ResetAaResourcesUnlocked();
 }
 
 void LS2Pipeline::Shutdown() {
@@ -144,6 +161,11 @@ void LS2Pipeline::SetParamsForTesting(float sharpness, float deringing, float an
     config_.ls2_deringing = deringing;
     config_.ls2_antialiasing = antialiasing;
     config_.ls2_detail_strength = detail_strength;
+}
+
+void LS2Pipeline::SetUpscaleModeForTesting(uint32_t mode) {
+    std::lock_guard lock(mutex_);
+    config_.ls2_upscale_mode = mode;
 }
 
 void LS2Pipeline::SetDetailSourceForTesting(Ls2DetailSource source) {
@@ -162,6 +184,7 @@ bool LS2Pipeline::UpdateParamsBuffer(ID3D11DeviceContext* ctx, float detail_gain
     params.AntiAliasing = config_.ls2_antialiasing;
     params.DetailStrength = config_.ls2_detail_strength * detail_gain;
     params.HdrPeakScale = 1.0f;
+    params.UpscaleMode = static_cast<float>(config_.ls2_upscale_mode);
     std::memcpy(mapped.pData, &params, sizeof(params));
     ctx->Unmap(params_cb_.Get(), 0);
     return true;
@@ -177,6 +200,78 @@ bool LS2Pipeline::UseFusedFor(ShaderRole role) const {
         return role == ShaderRole::LS1_Perf_P1;
     }
 }
+
+bool LS2Pipeline::EnsureAaResourcesUnlocked(uint32_t w, uint32_t h, bool hdr) {
+    const DXGI_FORMAT fmt = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (aa_tex_ && aa_w_ == w && aa_h_ == h && aa_fmt_ == fmt) {
+        return true;
+    }
+    ResetAaResourcesUnlocked();
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, aa_tex_.GetAddressOf())) ||
+        FAILED(device_->CreateShaderResourceView(aa_tex_.Get(), nullptr, aa_srv_.GetAddressOf())) ||
+        FAILED(device_->CreateUnorderedAccessView(aa_tex_.Get(), nullptr, aa_uav_.GetAddressOf()))) {
+        ResetAaResourcesUnlocked();
+        return false;
+    }
+    aa_w_ = w;
+    aa_h_ = h;
+    aa_fmt_ = fmt;
+    return true;
+}
+
+// Runs CS_LS2_EdgeAA on `input` (the texture LS1 pass 1 reads) into aa_tex_, restoring all state.
+bool LS2Pipeline::RunEdgeAaUnlocked(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* input, uint32_t w, uint32_t h) {
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> orig_cs;
+    ctx->CSGetShader(orig_cs.GetAddressOf(), nullptr, nullptr);
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> orig_t0;
+    ctx->CSGetShaderResources(0, 1, orig_t0.GetAddressOf());
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> orig_u0;
+    ctx->CSGetUnorderedAccessViews(0, 1, orig_u0.GetAddressOf());
+    Microsoft::WRL::ComPtr<ID3D11Buffer> orig_b1;
+    ctx->CSGetConstantBuffers(1, 1, orig_b1.GetAddressOf());
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> orig_s0;
+    ctx->CSGetSamplers(0, 1, orig_s0.GetAddressOf());
+
+    ID3D11ShaderResourceView* t0[] = {input};
+    ctx->CSSetShaderResources(0, 1, t0);
+    ID3D11UnorderedAccessView* u0[] = {aa_uav_.Get()};
+    ctx->CSSetUnorderedAccessViews(0, 1, u0, nullptr);
+    ID3D11Buffer* b1[] = {params_cb_.Get()};
+    ctx->CSSetConstantBuffers(1, 1, b1);
+    ID3D11SamplerState* s0[] = {linear_clamp_sampler_.Get()};
+    ctx->CSSetSamplers(0, 1, s0);
+    ctx->CSSetShader(cs_edge_aa_.Get(), nullptr, 0);
+    CallOrigDispatch(ctx, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
+
+    ID3D11UnorderedAccessView* ru0[] = {orig_u0.Get()};
+    ctx->CSSetUnorderedAccessViews(0, 1, ru0, nullptr);
+    ID3D11ShaderResourceView* rt0[] = {orig_t0.Get()};
+    ctx->CSSetShaderResources(0, 1, rt0);
+    ID3D11Buffer* rb1[] = {orig_b1.Get()};
+    ctx->CSSetConstantBuffers(1, 1, rb1);
+    ID3D11SamplerState* rs0[] = {orig_s0.Get()};
+    ctx->CSSetSamplers(0, 1, rs0);
+    ctx->CSSetShader(orig_cs.Get(), nullptr, 0);
+    return true;
+}
+
+namespace {
+
+bool IsHdrFormat(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R10G10B10A2_UNORM ||
+           f == DXGI_FORMAT_R32G32B32A32_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT;
+}
+
+} // namespace
 
 bool LS2Pipeline::TryInterceptDispatch(
     ID3D11DeviceContext* ctx,
@@ -208,47 +303,82 @@ bool LS2Pipeline::TryInterceptDispatch(
         }
     }
 
-    // ---- Pass 1 (start of an LS1 frame): latch the detail source for this frame ----
+    // ---- Pass 1 (start of an LS1 frame) ----
     if (role == ShaderRole::LS1_Balanced_P1 || role == ShaderRole::LS1_Perf_P1) {
         frame_preset_ = shader_info.entry->variant;
         frame_uses_fused_ = UseFusedFor(role);
+        frame_aa_ran_ = false;
         has_fresh_residual_ = false;
-        if (!frame_uses_fused_) {
-            return false; // LS1's trained CNN writes its own residual; we only replace Shader 146.
-        }
 
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> bound_t0;
-        ctx->CSGetShaderResources(0, 1, bound_t0.GetAddressOf());
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> input;
+        ctx->CSGetShaderResources(0, 1, input.GetAddressOf());
         uint32_t in_w = tg_x * 16u;
         uint32_t in_h = tg_y * 16u;
-        if (bound_t0) {
+        bool hdr = false;
+        if (input) {
             Microsoft::WRL::ComPtr<ID3D11Resource> res;
-            bound_t0->GetResource(res.GetAddressOf());
+            input->GetResource(res.GetAddressOf());
             Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
             if (res && SUCCEEDED(res.As(&tex))) {
                 D3D11_TEXTURE2D_DESC td{};
                 tex->GetDesc(&td);
                 in_w = td.Width;
                 in_h = td.Height;
+                hdr = IsHdrFormat(td.Format);
             }
         }
-        if (!EnsureResourcesUnlocked(device_.Get(), in_w, in_h)) {
-            frame_uses_fused_ = false;
+        if (!UpdateParamsBuffer(ctx, 1.0f)) {
             return false;
         }
 
+        // 1. Anti-alias the input once. LS1's CNN (or the fused pass) and the final
+        //    reconstruction both consume the AA'd image, so detail is never rebuilt on jaggies.
+        if (input && config_.ls2_antialiasing > 0.0f && EnsureAaResourcesUnlocked(in_w, in_h, hdr)) {
+            frame_aa_ran_ = RunEdgeAaUnlocked(ctx, input.Get(), in_w, in_h);
+        }
+
+        auto run_ls1_pass1_on_aa = [&]() {
+            ID3D11ShaderResourceView* t0[] = {aa_srv_.Get()};
+            ctx->CSSetShaderResources(0, 1, t0);
+            CallOrigDispatch(ctx, tg_x, tg_y, tg_z); // LS1's own trained pass 1 (still bound)
+            ID3D11ShaderResourceView* rt0[] = {input.Get()};
+            ctx->CSSetShaderResources(0, 1, rt0);
+        };
+
+        if (frame_uses_fused_ && !EnsureResourcesUnlocked(device_.Get(), in_w, in_h)) {
+            frame_uses_fused_ = false;
+        }
+        if (!frame_uses_fused_) {
+            if (!frame_aa_ran_) {
+                return false; // vanilla LS1 pass 1 on the original input
+            }
+            run_ls1_pass1_on_aa();
+            return true;
+        }
+
+        // 2. Fast fused detail pass replaces LS1 passes 1..3.
         Microsoft::WRL::ComPtr<ID3D11ComputeShader> orig_cs;
         ctx->CSGetShader(orig_cs.GetAddressOf(), nullptr, nullptr);
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> orig_u0;
         ctx->CSGetUnorderedAccessViews(0, 1, orig_u0.GetAddressOf());
+        Microsoft::WRL::ComPtr<ID3D11Buffer> orig_b1;
+        ctx->CSGetConstantBuffers(1, 1, orig_b1.GetAddressOf());
 
+        ID3D11ShaderResourceView* t0[] = {frame_aa_ran_ ? aa_srv_.Get() : input.Get()};
+        ctx->CSSetShaderResources(0, 1, t0);
         ID3D11UnorderedAccessView* uavs[] = {residual_uav_.Get()};
         ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        ID3D11Buffer* b1[] = {params_cb_.Get()};
+        ctx->CSSetConstantBuffers(1, 1, b1);
         ctx->CSSetShader(cs_fused_detail_.Get(), nullptr, 0);
         CallOrigDispatch(ctx, (in_w + 15u) / 16u, (in_h + 15u) / 16u, 1u);
 
         ID3D11UnorderedAccessView* restore_u0[] = {orig_u0.Get()};
         ctx->CSSetUnorderedAccessViews(0, 1, restore_u0, nullptr);
+        ID3D11ShaderResourceView* rt0[] = {input.Get()};
+        ctx->CSSetShaderResources(0, 1, rt0);
+        ID3D11Buffer* rb1[] = {orig_b1.Get()};
+        ctx->CSSetConstantBuffers(1, 1, rb1);
         ctx->CSSetShader(orig_cs.Get(), nullptr, 0);
         has_fresh_residual_ = true;
         return true;
@@ -261,7 +391,9 @@ bool LS2Pipeline::TryInterceptDispatch(
 
     // ---- Shader 146 -> CS_LS2_Reconstruct ----
     const bool use_fused_residual = frame_uses_fused_ && has_fresh_residual_ && residual_srv_;
+    const bool use_aa_input = frame_aa_ran_ && aa_srv_;
     has_fresh_residual_ = false;
+    frame_aa_ran_ = false;
     // The fused residual is preset-agnostic, so LS1's sharpness preset (0..4) scales it.
     // LS1's CNN residual already encodes the preset in its weights.
     const float detail_gain = use_fused_residual ? (0.6f + 0.2f * static_cast<float>(frame_preset_)) : 1.0f;
@@ -271,8 +403,9 @@ bool LS2Pipeline::TryInterceptDispatch(
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> orig_cs;
     ctx->CSGetShader(orig_cs.GetAddressOf(), nullptr, nullptr);
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> orig_t0;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> orig_t0, orig_t1;
     ctx->CSGetShaderResources(0, 1, orig_t0.GetAddressOf());
+    ctx->CSGetShaderResources(1, 1, orig_t1.GetAddressOf());
     Microsoft::WRL::ComPtr<ID3D11Buffer> orig_b1;
     ctx->CSGetConstantBuffers(1, 1, orig_b1.GetAddressOf());
     Microsoft::WRL::ComPtr<ID3D11SamplerState> orig_s0;
@@ -281,6 +414,10 @@ bool LS2Pipeline::TryInterceptDispatch(
     if (use_fused_residual) {
         ID3D11ShaderResourceView* srvs[] = {residual_srv_.Get()};
         ctx->CSSetShaderResources(0, 1, srvs);
+    }
+    if (use_aa_input) {
+        ID3D11ShaderResourceView* srvs[] = {aa_srv_.Get()};
+        ctx->CSSetShaderResources(1, 1, srvs);
     }
     ID3D11Buffer* cbs[] = {params_cb_.Get()};
     ctx->CSSetConstantBuffers(1, 1, cbs);
@@ -294,8 +431,8 @@ bool LS2Pipeline::TryInterceptDispatch(
     CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
 
     // Restore Lossless.dll's bindings exactly (including a null s0).
-    ID3D11ShaderResourceView* restore_t0[] = {orig_t0.Get()};
-    ctx->CSSetShaderResources(0, 1, restore_t0);
+    ID3D11ShaderResourceView* restore_t[] = {orig_t0.Get(), orig_t1.Get()};
+    ctx->CSSetShaderResources(0, 2, restore_t);
     ID3D11Buffer* restore_b1[] = {orig_b1.Get()};
     ctx->CSSetConstantBuffers(1, 1, restore_b1);
     if (bound_own_sampler) {
@@ -303,6 +440,7 @@ bool LS2Pipeline::TryInterceptDispatch(
         ctx->CSSetSamplers(0, 1, restore_s0);
     }
     ctx->CSSetShader(orig_cs.Get(), nullptr, 0);
+    ++reconstruct_count_;
     return true;
 }
 

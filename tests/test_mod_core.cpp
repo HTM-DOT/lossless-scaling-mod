@@ -3,6 +3,7 @@
 #include "ls2_pipeline.h"
 #include "lsfg4_pipeline.h"
 #include "mod_hooks.h"
+#include "telemetry.h"
 
 #include <d3dcompiler.h>
 
@@ -193,7 +194,7 @@ void TestAbiLayouts() {
     static_assert(offsetof(lsmod::LSFG3_CB, ResolutionInvScale) == 0x18);
     static_assert(offsetof(lsmod::LSFG3_CB, Timestamp) == 0x1C);
     static_assert(offsetof(lsmod::LSFG3_CB, UiThreshold) == 0x20);
-    static_assert(sizeof(lsmod::LSFG4ParamsCB) == 16);
+    static_assert(sizeof(lsmod::LSFG4ParamsCB) == 32);
     std::puts("[PASS] TestAbiLayouts");
 }
 
@@ -502,6 +503,7 @@ void TestLs2AgainstRealLs1(WarpEnv& env, HMODULE ori) {
         // LS2 (auto detail source, Balanced -> LS1 CNN residual) with all extras off == LS1.
         hooks.ForceVariantsForTesting(true, false);
         ls2->SetDetailSourceForTesting(lsmod::Ls2DetailSource::Auto);
+        ls2->SetUpscaleModeForTesting(0); // LS1-exact bilinear base
         ls2->SetParamsForTesting(0.0f, 0.0f, 0.0f, 1.0f);
         rig.RunAll(ctx);
         const auto ls2_exact = ReadbackF32(dev, ctx, rig.out.tex.Get());
@@ -512,6 +514,7 @@ void TestLs2AgainstRealLs1(WarpEnv& env, HMODULE ori) {
 
         // Default LS2 (AA + deringing) stays close to LS1's composition.
         lsmod::ModConfig def;
+        ls2->SetUpscaleModeForTesting(def.ls2_upscale_mode);
         ls2->SetParamsForTesting(def.ls2_sharpness, def.ls2_deringing, def.ls2_antialiasing, def.ls2_detail_strength);
         rig.RunAll(ctx);
         const auto ls2_default = ReadbackF32(dev, ctx, rig.out.tex.Get());
@@ -558,6 +561,292 @@ void TestLs2AgainstRealLs1(WarpEnv& env, HMODULE ori) {
     }
     hooks.ForceVariantsForTesting(false, false);
     std::puts("[PASS] TestLs2AgainstRealLs1");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Objective image quality: aliased low-res render -> 1.5x, compared with a supersampled
+// ground truth of the same analytic scene. Edge PSNR isolates staircase / ringing errors.
+// ---------------------------------------------------------------------------------------------
+void SceneColor(float u, float v, float* rgb) {
+    rgb[0] = 0.20f + 0.15f * v; rgb[1] = 0.30f + 0.20f * v; rgb[2] = 0.45f + 0.15f * v; // sky gradient
+    const float dx = u - 0.33f, dy = (v - 0.52f) * 0.5625f;
+    if (dx * dx + dy * dy < 0.20f * 0.20f) { rgb[0] = 0.90f; rgb[1] = 0.75f; rgb[2] = 0.20f; } // disc
+    const float ang = 0.44f, cs = std::cos(ang), sn = std::sin(ang);
+    const float bx = (u - 0.70f) * cs + (v - 0.55f) * 0.5625f * sn, by = -(u - 0.70f) * sn + (v - 0.55f) * 0.5625f * cs;
+    if (std::fabs(bx) < 0.20f && std::fabs(by) < 0.030f) { rgb[0] = 0.10f; rgb[1] = 0.08f; rgb[2] = 0.12f; } // rotated bar (dark, high contrast)
+    const float lx = 0.90f, ly = -0.20f * 0.5625f, len = std::sqrt(lx * lx + ly * ly);
+    const float dist = std::fabs(((u - 0.05f) * ly - (v - 0.90f) * 0.5625f * lx) / len);
+    if (dist < 0.0045f && u > 0.05f && u < 0.95f) { rgb[0] = rgb[1] = rgb[2] = 0.95f; } // thin diagonal line
+    if (u > 0.04f && u < 0.30f && v > 0.62f && v < 0.95f) {                             // saturated: green field
+        rgb[0] = 0.10f; rgb[1] = 0.65f; rgb[2] = 0.15f;
+        const float rx = u - 0.17f, ry = (v - 0.78f) * 0.5625f;
+        if (rx * rx + ry * ry < 0.07f * 0.07f) { rgb[0] = 0.85f; rgb[1] = 0.12f; rgb[2] = 0.10f; } // red disc
+        if (std::fabs(u - 0.26f) < 0.012f) { rgb[0] = 0.10f; rgb[1] = 0.20f; rgb[2] = 0.90f; }     // blue bar
+    }
+    if (u > 0.56f && u < 0.96f && v > 0.76f && v < 0.98f) {                             // fine texture
+        const float tx = std::sin(u * 38.0f * 6.2832f) * std::sin(v * 21.0f * 6.2832f + 1.3f * std::sin(u * 9.0f));
+        const float ty = std::sin((u + v) * 27.0f * 6.2832f);
+        rgb[0] = 0.48f + 0.20f * tx + 0.06f * ty; rgb[1] = 0.40f + 0.16f * tx + 0.05f * ty; rgb[2] = 0.28f + 0.10f * tx;
+    }
+    if (v > 0.08f && v < 0.20f && u > 0.06f && u < 0.30f) {                             // HUD-like glyph bars
+        const float cell = std::fmod((u - 0.06f) * 40.0f, 1.0f);
+        if (cell < 0.30f) { rgb[0] = rgb[1] = rgb[2] = 1.0f; }
+    }
+}
+
+struct QualityScore { float psnr; float edge_psnr; float jag_px = 0; float width_px = 0;
+                      float de_edges = 0; float de_sat = 0; float tex_corr = 0; float tex_energy = 0; };
+
+void ToLab(const float* rgb, float* lab) {
+    float lin[3];
+    for (int i = 0; i < 3; ++i) {
+        const float c = std::clamp(rgb[i], 0.0f, 1.0f);
+        lin[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    const float X = (0.4124f * lin[0] + 0.3576f * lin[1] + 0.1805f * lin[2]) / 0.9505f;
+    const float Y = 0.2126f * lin[0] + 0.7152f * lin[1] + 0.0722f * lin[2];
+    const float Z = (0.0193f * lin[0] + 0.1192f * lin[1] + 0.9505f * lin[2]) / 1.0890f;
+    auto f = [](float t) { return t > 0.008856f ? std::cbrt(t) : 7.787f * t + 16.0f / 116.0f; };
+    lab[0] = 116.0f * f(Y) - 16.0f;
+    lab[1] = 500.0f * (f(X) - f(Y));
+    lab[2] = 200.0f * (f(Y) - f(Z));
+}
+
+float DeltaE(const float* a, const float* b) {
+    float la[3], lb[3];
+    ToLab(a, la);
+    ToLab(b, lb);
+    return std::sqrt((la[0] - lb[0]) * (la[0] - lb[0]) + (la[1] - lb[1]) * (la[1] - lb[1]) + (la[2] - lb[2]) * (la[2] - lb[2]));
+}
+
+// Fine-texture fidelity: correlation and energy ratio of the 3x3 high-pass (luma) vs ground truth.
+void TextureFidelity(const std::vector<float>& img, const std::vector<float>& gt, uint32_t W, uint32_t H,
+                     float* corr, float* energy) {
+    auto L = [&](const std::vector<float>& v, uint32_t x, uint32_t y) {
+        const float* p = &v[(static_cast<size_t>(y) * W + x) * 4];
+        return 0.299f * std::clamp(p[0], 0.0f, 1.0f) + 0.587f * std::clamp(p[1], 0.0f, 1.0f) + 0.114f * std::clamp(p[2], 0.0f, 1.0f);
+    };
+    auto hp = [&](const std::vector<float>& v, uint32_t x, uint32_t y) {
+        float m = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) m += L(v, x + dx, y + dy);
+        return L(v, x, y) - m / 9.0f;
+    };
+    double sab = 0, saa = 0, sbb = 0;
+    for (uint32_t y = static_cast<uint32_t>(0.80f * H); y < static_cast<uint32_t>(0.95f * H); ++y)
+        for (uint32_t x = static_cast<uint32_t>(0.60f * W); x < static_cast<uint32_t>(0.92f * W); ++x) {
+            const double a = hp(img, x, y), b = hp(gt, x, y);
+            sab += a * b; saa += a * a; sbb += b * b;
+        }
+    *corr = static_cast<float>(sab / std::sqrt(std::max(saa * sbb, 1e-12)));
+    *energy = static_cast<float>(std::sqrt(saa / std::max(sbb, 1e-12)));
+}
+
+QualityScore ScoreAgainst(const std::vector<float>& img, const std::vector<float>& gt, const std::vector<uint8_t>& edge_mask) {
+    double se = 0.0, se_edge = 0.0;
+    size_t n = 0, n_edge = 0;
+    for (size_t p = 0; p < edge_mask.size(); ++p) {
+        for (int c = 0; c < 3; ++c) {
+            const double d = std::clamp(img[p * 4 + c], 0.0f, 1.0f) - gt[p * 4 + c];
+            se += d * d; ++n;
+            if (edge_mask[p]) { se_edge += d * d; ++n_edge; }
+        }
+    }
+    auto psnr = [](double mse) { return static_cast<float>(10.0 * std::log10(1.0 / std::max(mse, 1e-12))); };
+    return {psnr(se / std::max<size_t>(n, 1)), psnr(se_edge / std::max<size_t>(n_edge, 1))};
+}
+
+// Staircase / sharpness along the long edge of the rotated bar (pixel-exact geometry from
+// SceneColor; output is 288x162 so the isotropic scale is OW pixels per unit).
+struct EdgeGeometry { float jag_px; float width_px; };
+
+EdgeGeometry MeasureBarEdge(const std::vector<float>& img, uint32_t W, uint32_t H) {
+    auto L = [&](float x, float y) {
+        x = std::clamp(x - 0.5f, 0.0f, W - 1.001f);
+        y = std::clamp(y - 0.5f, 0.0f, H - 1.001f);
+        const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
+        const float fx = x - x0, fy = y - y0;
+        auto l = [&](int xx, int yy) {
+            const float* p = &img[(static_cast<size_t>(yy) * W + xx) * 4];
+            return 0.299f * std::clamp(p[0], 0.0f, 1.0f) + 0.587f * std::clamp(p[1], 0.0f, 1.0f) + 0.114f * std::clamp(p[2], 0.0f, 1.0f);
+        };
+        return (l(x0, y0) * (1 - fx) + l(x0 + 1, y0) * fx) * (1 - fy) + (l(x0, y0 + 1) * (1 - fx) + l(x0 + 1, y0 + 1) * fx) * fy;
+    };
+    const float ang = 0.44f, cs = std::cos(ang), sn = std::sin(ang);
+    const float cx = 0.70f * W, cy = 0.55f * H, half_w = 0.030f * W;
+    const float nx = -sn, ny = cs; // across the edge
+    std::vector<float> pos;
+    double width_acc = 0.0;
+    int width_n = 0;
+    for (float t = -25.0f; t <= 25.0f; t += 0.5f) {
+        const float ex = cx + t * cs + half_w * nx, ey = cy + t * sn + half_w * ny; // nominal edge point
+        float prof[33];
+        for (int k = 0; k < 33; ++k) {
+            const float d = -4.0f + 0.25f * k;
+            prof[k] = L(ex + d * nx, ey + d * ny);
+        }
+        const float inside = prof[0], outside = prof[32];
+        const float span = outside - inside;
+        if (std::fabs(span) < 0.05f) continue;
+        auto cross = [&](float frac) {
+            const float target = inside + frac * span;
+            for (int k = 0; k < 32; ++k) {
+                const float a = prof[k] - target, b = prof[k + 1] - target;
+                if ((a <= 0 && b >= 0) || (a >= 0 && b <= 0)) {
+                    const float f = (std::fabs(b - a) > 1e-6f) ? a / (a - b) : 0.5f;
+                    return -4.0f + 0.25f * (k + f);
+                }
+            }
+            return 0.0f;
+        };
+        pos.push_back(cross(0.5f));
+        width_acc += std::fabs(cross(0.9f) - cross(0.1f));
+        ++width_n;
+    }
+    double mean = 0.0;
+    for (float p : pos) mean += p;
+    mean /= std::max<size_t>(pos.size(), 1);
+    double var = 0.0;
+    for (float p : pos) var += (p - mean) * (p - mean);
+    return {static_cast<float>(std::sqrt(var / std::max<size_t>(pos.size(), 1))),
+            static_cast<float>(width_acc / std::max(width_n, 1))};
+}
+
+void TestLs2QualityVsGroundTruth(WarpEnv& env, HMODULE ori) {
+    auto& hooks = lsmod::ModHooks::Instance();
+    lsmod::LS2Pipeline* ls2 = hooks.LS2();
+    ID3D11Device* dev = env.dev.Get();
+    ID3D11DeviceContext* ctx = env.ctx.Get();
+    constexpr uint32_t IW = 192, IH = 108, OW = 288, OH = 162;
+
+    // Aliased input: one point sample per pixel centre (no AA, like a low-res game render).
+    std::vector<uint32_t> px(IW * IH);
+    for (uint32_t y = 0; y < IH; ++y)
+        for (uint32_t x = 0; x < IW; ++x) {
+            float c[3];
+            SceneColor((x + 0.5f) / IW, (y + 0.5f) / IH, c);
+            auto q = [](float f) { return static_cast<uint32_t>(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f)); };
+            px[y * IW + x] = (255u << 24) | (q(c[2]) << 16) | (q(c[1]) << 8) | q(c[0]);
+        }
+    // Ground truth at output resolution: 8x8 supersampled box filter.
+    std::vector<float> gt(OW * OH * 4, 1.0f);
+    for (uint32_t y = 0; y < OH; ++y)
+        for (uint32_t x = 0; x < OW; ++x) {
+            float acc[3] = {0, 0, 0};
+            for (int sy = 0; sy < 8; ++sy)
+                for (int sx = 0; sx < 8; ++sx) {
+                    float c[3];
+                    SceneColor((x + (sx + 0.5f) / 8.0f) / OW, (y + (sy + 0.5f) / 8.0f) / OH, c);
+                    for (int k = 0; k < 3; ++k) acc[k] += c[k];
+                }
+            for (int k = 0; k < 3; ++k) gt[(y * OW + x) * 4 + k] = acc[k] / 64.0f;
+        }
+    std::vector<uint8_t> edges(OW * OH, 0);
+    size_t edge_count = 0;
+    auto lum = [&](uint32_t x, uint32_t y) {
+        const float* g = &gt[(y * OW + x) * 4];
+        return 0.299f * g[0] + 0.587f * g[1] + 0.114f * g[2];
+    };
+    for (uint32_t y = 1; y + 1 < OH; ++y)
+        for (uint32_t x = 1; x + 1 < OW; ++x)
+            if (std::fabs(lum(x + 1, y) - lum(x - 1, y)) + std::fabs(lum(x, y + 1) - lum(x, y - 1)) > 0.08f) {
+                edges[y * OW + x] = 1;
+                ++edge_count;
+            }
+
+    auto create_real_cs = [&](uint16_t id) {
+        std::vector<uint8_t> bytes;
+        ComPtr<ID3D11ComputeShader> cs;
+        if (LoadRcDataResource(ori, id, bytes)) dev->CreateComputeShader(bytes.data(), bytes.size(), nullptr, cs.GetAddressOf());
+        return cs;
+    };
+    Ls1Rig rig;
+    rig.in_w = IW; rig.in_h = IH; rig.out_w = OW; rig.out_h = OH;
+    rig.cs147 = create_real_cs(153); // LS1 Balanced preset 2 (middle sharpness)
+    rig.cs148 = create_real_cs(154);
+    rig.cs149 = create_real_cs(155);
+    rig.cs146 = create_real_cs(146);
+    rig.samp = MakeLinearSampler(dev);
+    rig.input = MakeTex(dev, IW, IH, DXGI_FORMAT_R8G8B8A8_UNORM, px.data(), IW * 4, false);
+    rig.featA = MakeTex(dev, IW, IH, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0, true);
+    rig.featB = MakeTex(dev, IW, IH, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0, true);
+    rig.resid = MakeTex(dev, IW * 2, IH * 2, DXGI_FORMAT_R8_SNORM, nullptr, 0, true);
+    rig.out = MakeOutF32(dev, OW, OH);
+    lsmod::LS1_CB cb{IW, IH, IW, IH, 0, 0, 0, 0, OW, OH, 0, 0};
+    rig.cb = MakeCb(dev, &cb, sizeof(cb));
+
+    lsmod::ModConfig def;
+    auto run = [&](bool ls2_on, uint32_t mode, float sharp, float dering, float aa, float detail) {
+        hooks.ForceVariantsForTesting(ls2_on, false);
+        ls2->SetDetailSourceForTesting(lsmod::Ls2DetailSource::Auto);
+        ls2->SetUpscaleModeForTesting(mode);
+        ls2->SetParamsForTesting(sharp, dering, aa, detail);
+        rig.RunAll(ctx);
+        const auto img = ReadbackF32(dev, ctx, rig.out.tex.Get());
+        QualityScore q = ScoreAgainst(img, gt, edges);
+        const EdgeGeometry g = MeasureBarEdge(img, OW, OH);
+        q.jag_px = g.jag_px;
+        q.width_px = g.width_px;
+        double de_e = 0, de_s = 0;
+        size_t ne = 0, ns = 0;
+        for (size_t px_i = 0; px_i < edges.size(); ++px_i) {
+            const float* gp = &gt[px_i * 4];
+            const float mx = std::max(gp[0], std::max(gp[1], gp[2])), mn = std::min(gp[0], std::min(gp[1], gp[2]));
+            const float de = DeltaE(&img[px_i * 4], gp);
+            if (edges[px_i]) { de_e += de; ++ne; }
+            if (mx - mn > 0.45f) { de_s += de; ++ns; }
+        }
+        q.de_edges = static_cast<float>(de_e / std::max<size_t>(ne, 1));
+        q.de_sat = static_cast<float>(de_s / std::max<size_t>(ns, 1));
+        TextureFidelity(img, gt, OW, OH, &q.tex_corr, &q.tex_energy);
+        return q;
+    };
+    const EdgeGeometry gt_geo = MeasureBarEdge(gt, OW, OH);
+    const QualityScore bil = run(true, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+    const QualityScore ls1 = run(false, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+    const QualityScore ls2_noaa = run(true, 1, def.ls2_sharpness, def.ls2_deringing, 0.0f, def.ls2_detail_strength);
+    const QualityScore q_ls2 = run(true, 1, def.ls2_sharpness, def.ls2_deringing, def.ls2_antialiasing, def.ls2_detail_strength);
+    if (std::getenv("LSMOD_SWEEP")) {
+        for (uint32_t mode : {0u, 1u})
+            for (float aa : {0.0f, 0.5f, 0.8f, 1.0f})
+                for (float detail : {0.0f, 0.3f, 0.65f, 1.0f})
+                    for (float dering : {0.0f, 0.9f}) {
+                        const QualityScore q = run(true, mode, 0.0f, dering, aa, detail);
+                        std::printf("SWEEP mode=%u aa=%.2f detail=%.2f dering=%.1f psnr=%.2f edge=%.2f jag=%.3f width=%.2f dEe=%.2f dEs=%.2f tcorr=%.3f tE=%.2f\n",
+                                    mode, aa, detail, dering, q.psnr, q.edge_psnr, q.jag_px, q.width_px, q.de_edges, q.de_sat, q.tex_corr, q.tex_energy);
+                    }
+    }
+    hooks.ForceVariantsForTesting(false, false);
+
+    std::printf("       quality vs supersampled ground truth (%zu edge px)   PSNR   edge-PSNR  staircase  edge width\n", edge_count);
+    auto row2 = [](const char* name, const QualityScore& q) {
+        std::printf("         %-46s dE(edges) %5.2f  dE(saturated) %5.2f  texture corr %5.3f  energy %4.2f\n",
+                    name, q.de_edges, q.de_sat, q.tex_corr, q.tex_energy);
+    };
+    auto row = [](const char* name, const QualityScore& q) {
+        std::printf("         %-46s %6.2f  %6.2f dB  %5.3f px  %5.2f px\n", name, q.psnr, q.edge_psnr, q.jag_px, q.width_px);
+    };
+    std::printf("         %-46s    -       -      %5.3f px  %5.2f px\n", "ground truth (8x8 supersampled)", gt_geo.jag_px, gt_geo.width_px);
+    row("bilinear", bil);
+    row("LS1 Balanced (real shaders)", ls1);
+    row("LS2 without AA", ls2_noaa);
+    row("LS2 default (AA + edge-adaptive + dering)", q_ls2);
+    row2("bilinear", bil);
+    row2("LS1 Balanced (real shaders)", ls1);
+    row2("LS2 without AA", ls2_noaa);
+    row2("LS2 default", q_ls2);
+    CHECK(q_ls2.edge_psnr > ls1.edge_psnr + 0.5f, "LS2 must beat LS1 on edges by > 0.5 dB");
+    CHECK(q_ls2.edge_psnr > bil.edge_psnr, "LS2 must beat bilinear on edges");
+    CHECK(q_ls2.edge_psnr > ls2_noaa.edge_psnr, "Input AA must improve edges");
+    CHECK(q_ls2.psnr > ls1.psnr, "LS2 must beat LS1 overall");
+    CHECK(q_ls2.jag_px < ls1.jag_px * 0.7f, "LS2 must cut LS1's staircase by > 30%");
+    CHECK(q_ls2.jag_px < bil.jag_px * 0.7f, "LS2 must cut bilinear's staircase by > 30%");
+    CHECK(q_ls2.width_px < bil.width_px * 0.75f, "LS2 must stay sharper than bilinear");
+    CHECK(q_ls2.tex_corr > bil.tex_corr, "LS2 must preserve real texture detail better than bilinear");
+    CHECK(q_ls2.tex_corr > ls1.tex_corr + 0.05f, "LS2 must preserve real texture detail better than LS1");
+    CHECK(std::fabs(q_ls2.tex_energy - 1.0f) < 0.15f, "LS2 texture contrast must match the ground truth (no fake sharpening)");
+    CHECK(q_ls2.de_edges < bil.de_edges && q_ls2.de_edges < ls1.de_edges, "LS2 must have the lowest colour error on edges");
+    std::puts("[PASS] TestLs2QualityVsGroundTruth");
 }
 
 void TestLsfg4AgainstRealShader256(WarpEnv& env, HMODULE ori) {
@@ -635,6 +924,187 @@ void TestLsfg4AgainstRealShader256(WarpEnv& env, HMODULE ori) {
         const auto robust = run(ts);
         CHECK(AllFinite(robust), "LSFG4 robust output must be finite");
         std::printf("       LSFG4(consistency 1) vs Shader 256 @t=%.2f: mean |diff| = %.5f\n", ts, MeanAbsDiffRgb(vanilla, robust));
+    }
+
+    // Artefact test: textured pan of +8 px between real frames; the true t=0.5 frame is known.
+    // Candidate A = correct flow; candidate B = wrong flow that the logits PREFER in the left half
+    // (simulating CNN mistakes). Error vs ground truth shows how often the wrong warp leaks out.
+    {
+        auto tex_at = [](float x, float y, float* o) {
+            o[0] = 0.5f + 0.35f * std::sin(x * 0.9f) * std::cos(y * 0.7f);
+            o[1] = 0.5f + 0.35f * std::sin(x * 0.37f + y * 0.21f);
+            o[2] = ((static_cast<int>(std::floor(x / 3.0f)) + static_cast<int>(std::floor(y / 3.0f))) & 1) ? 0.8f : 0.2f;
+            o[3] = 1.0f;
+        };
+        Tex p0 = MakeRgba16f(dev, W, H, fill([&](uint32_t x, uint32_t y, float* o) { tex_at(x + 0.5f, y + 0.5f, o); }));
+        Tex p1 = MakeRgba16f(dev, W, H, fill([&](uint32_t x, uint32_t y, float* o) { tex_at(x + 0.5f - 8.0f, y + 0.5f, o); }));
+        Tex fa = MakeRgba16f(dev, W, H, fill([](uint32_t, uint32_t, float* o) { o[0] = -4; o[1] = 0; o[2] = 4; o[3] = 0; }));
+        Tex fb = MakeRgba16f(dev, W, H, fill([](uint32_t, uint32_t, float* o) { o[0] = 3; o[1] = 1; o[2] = -2; o[3] = -3; }));
+        Tex lgt = MakeRgba16f(dev, W, H, fill([](uint32_t x, uint32_t, float* o) {
+            const float wrong = (x < 48) ? 1.0f : -1.0f;
+            o[0] = 0; o[1] = 0; o[2] = wrong; o[3] = wrong; }));
+        std::vector<float> truth(W * H * 4);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) tex_at(x + 0.5f - 4.0f, y + 0.5f, &truth[(y * W + x) * 4]);
+        auto run_pan = [&]() {
+            lsmod::LSFG3_CB cb{};
+            cb.ResolutionInvScale = 1.0f;
+            cb.Timestamp = 0.5f;
+            auto b0 = MakeCb(dev, &cb, sizeof(cb));
+            ClearCsState(ctx);
+            ID3D11Buffer* cbs[] = {b0.Get()};
+            ID3D11ShaderResourceView* srvs[] = {p0.srv.Get(), p1.srv.Get(), fa.srv.Get(), fb.srv.Get(), lgt.srv.Get()};
+            ID3D11SamplerState* samps[] = {samp.Get(), samp.Get()};
+            ID3D11UnorderedAccessView* uavs[] = {out.uav.Get()};
+            ctx->CSSetConstantBuffers(0, 1, cbs);
+            ctx->CSSetShaderResources(0, 5, srvs);
+            ctx->CSSetSamplers(0, 2, samps);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->CSSetShader(cs256.Get(), nullptr, 0);
+            ctx->Dispatch((W + 15) / 16, (H + 15) / 16, 1);
+            ClearCsState(ctx);
+            const auto img = ReadbackF32(dev, ctx, out.tex.Get());
+            double se = 0.0;
+            size_t n = 0;
+            for (uint32_t y = 4; y + 4 < H; ++y)       // skip borders (clamped samples)
+                for (uint32_t x = 12; x + 12 < W; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        const double d = img[(y * W + x) * 4 + c] - truth[(y * W + x) * 4 + c];
+                        se += d * d; ++n;
+                    }
+            return static_cast<float>(std::sqrt(se / std::max<size_t>(n, 1)));
+        };
+        hooks.ForceVariantsForTesting(false, false);
+        const float e256 = run_pan();
+        hooks.ForceVariantsForTesting(false, true);
+        fg->SetParamsForTesting(0.0f, 0.30f, 0.0f);
+        const float e_off = run_pan();
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f);
+        const float e_on = run_pan();
+        std::printf("       LSFG artefact test (RMSE vs true t=0.5 frame): Shader 256 %.4f | LSFG4 consistency 0 %.4f | LSFG4 default %.4f\n",
+                    e256, e_off, e_on);
+        CHECK(std::fabs(e_off - e256) < 1e-3f, "consistency 0 must equal Shader 256");
+        CHECK(e_on < e256 * 0.45f, "LSFG4 consistency must remove most wrong-candidate artefacts");
+        hooks.ForceVariantsForTesting(false, false);
+    }
+
+    // Racing test: road texture panning S px per real frame, static car + HUD, two noisy flow
+    // candidates (noise grows with speed) and per-pixel noisy confidence (choice flips between
+    // neighbours). Error vs the true mid-frame, for Shader 256 and LSFG 4 variants.
+    {
+        constexpr uint32_t RW = 192, RH = 108;
+        auto hash = [](uint32_t x, uint32_t y) {
+            uint32_t h = x * 374761393u + y * 668265263u;
+            h = (h ^ (h >> 13)) * 1274126177u;
+            return ((h ^ (h >> 16)) & 0xFFFF) / 65535.0f * 2.0f - 1.0f;
+        };
+        auto road = [](float x, float y, float* o) {
+            const float stripe = (std::fmod(std::fabs(x) * 0.11f, 1.0f) < 0.18f && y > 70.0f && y < 76.0f) ? 0.35f : 0.0f;
+            const float grain = 0.12f * std::sin(x * 0.83f + y * 0.37f) * std::sin(x * 0.29f - y * 0.61f);
+            o[0] = 0.35f + grain + stripe; o[1] = 0.37f + grain * 0.9f + stripe; o[2] = 0.40f + grain * 0.7f + stripe * 0.6f;
+            if (y < 40.0f) { o[0] = 0.45f + 0.1f * std::sin(x * 0.05f); o[1] = 0.60f; o[2] = 0.85f; } // sky
+            o[3] = 1.0f;
+        };
+        auto is_car = [](uint32_t x, uint32_t y) { return x > 80 && x < 112 && y > 78 && y < 100; };
+        auto car_col = [](uint32_t x, uint32_t y, float* o) {
+            o[0] = 0.75f + 0.15f * ((x / 4 + y / 4) & 1); o[1] = 0.10f; o[2] = 0.12f; o[3] = 1.0f; };
+        auto fill2 = [&](auto fn) {
+            std::vector<float> v(RW * RH * 4);
+            for (uint32_t y = 0; y < RH; ++y)
+                for (uint32_t x = 0; x < RW; ++x) fn(x, y, &v[(y * RW + x) * 4]);
+            return MakeRgba16f(dev, RW, RH, v);
+        };
+        Tex rout = MakeOutF32(dev, RW, RH);
+        std::printf("       racing test RMSE vs true mid-frame (speed px/frame: 256 | LSFG4 | +logit smooth 0.5 | +logit smooth 1.0 | flow smooth 1.0 only)\n");
+        float sum256 = 0, sumDef = 0, sumBest = 0;
+        float band_err = 0.0f;
+        for (float S : {8.0f, 16.0f, 24.0f}) {
+            const float sigma = 0.30f * S * 0.5f;
+            auto frame = [&](float shift) {
+                return fill2([&](uint32_t x, uint32_t y, float* o) {
+                    if (is_car(x, y)) car_col(x, y, o); else road(x + 0.5f - shift, y + 0.5f, o); });
+            };
+            Tex f0r = frame(0.0f), f1r = frame(S);
+            std::vector<float> truth(RW * RH * 4);
+            for (uint32_t y = 0; y < RH; ++y)
+                for (uint32_t x = 0; x < RW; ++x) {
+                    float* o = &truth[(y * RW + x) * 4];
+                    if (is_car(x, y)) car_col(x, y, o); else road(x + 0.5f - S * 0.5f, y + 0.5f, o);
+                }
+            auto flow = [&](float noise_scale, uint32_t seed) {
+                return fill2([&](uint32_t x, uint32_t y, float* o) {
+                    const float tx = is_car(x, y) ? 0.0f : -S * 0.5f;
+                    const float n0 = sigma * noise_scale * std::sin(x * 0.21f + seed) * std::cos(y * 0.17f + seed * 2);
+                    const float n1 = sigma * noise_scale * hash(x + seed, y);
+                    o[0] = tx + n0 + n1; o[1] = 0.5f * n1; o[2] = -tx - n0 + n1; o[3] = -0.5f * n1; });
+            };
+            Tex fA = flow(1.0f, 3), fB = flow(1.6f, 11);
+            Tex lg = fill2([&](uint32_t x, uint32_t y, float* o) {
+                const float pa = 0.4f + 1.2f * hash(x, y + 7), pb = 1.2f * hash(x + 5, y);
+                o[0] = pa; o[1] = pa; o[2] = pb; o[3] = pb; });
+            auto run_r = [&]() {
+                lsmod::LSFG3_CB cb{};
+                cb.ResolutionInvScale = 1.0f;
+                cb.Timestamp = 0.5f;
+                auto b0 = MakeCb(dev, &cb, sizeof(cb));
+                ClearCsState(ctx);
+                ID3D11Buffer* cbs[] = {b0.Get()};
+                ID3D11ShaderResourceView* srvs[] = {f0r.srv.Get(), f1r.srv.Get(), fA.srv.Get(), fB.srv.Get(), lg.srv.Get()};
+                ID3D11SamplerState* samps[] = {samp.Get(), samp.Get()};
+                ID3D11UnorderedAccessView* uavs[] = {rout.uav.Get()};
+                ctx->CSSetConstantBuffers(0, 1, cbs);
+                ctx->CSSetShaderResources(0, 5, srvs);
+                ctx->CSSetSamplers(0, 2, samps);
+                ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+                ctx->CSSetShader(cs256.Get(), nullptr, 0);
+                ctx->Dispatch((RW + 15) / 16, (RH + 15) / 16, 1);
+                ClearCsState(ctx);
+                const auto img = ReadbackF32(dev, ctx, rout.tex.Get());
+                double se = 0;
+                size_t n = 0;
+                for (uint32_t y = 2; y + 2 < RH; ++y)
+                    for (uint32_t x = 16; x + 16 < RW; ++x)
+                        for (int c = 0; c < 3; ++c) {
+                            const double d = img[(y * RW + x) * 4 + c] - truth[(y * RW + x) * 4 + c];
+                            se += d * d; ++n;
+                        }
+                double sb = 0;
+                size_t nb = 0;
+                for (uint32_t y = 74; y < 104; ++y)
+                    for (uint32_t x = 76; x < 116; ++x) {
+                        const bool inner = x > 84 && x < 108 && y > 82 && y < 96;
+                        if (inner) continue; // 4 px band around the car silhouette
+                        for (int c = 0; c < 3; ++c) {
+                            const double d = img[(y * RW + x) * 4 + c] - truth[(y * RW + x) * 4 + c];
+                            sb += d * d; ++nb;
+                        }
+                    }
+                band_err = static_cast<float>(std::sqrt(sb / std::max<size_t>(nb, 1)));
+                return static_cast<float>(std::sqrt(se / std::max<size_t>(n, 1)));
+            };
+            hooks.ForceVariantsForTesting(false, false);
+            const float e256 = run_r();
+            const float b256 = band_err;
+            hooks.ForceVariantsForTesting(false, true);
+            fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f);
+            const float eDef = run_r();
+            const float bDef = band_err;
+            fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.5f);
+            const float eS5 = run_r();
+            fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 1.0f);
+            const float eS10 = run_r();
+            fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f, 1.0f);
+            const float eS10F = run_r();
+            const float bFlow = band_err;
+            std::printf("         %4.0f: %.4f | %.4f | %.4f | %.4f | %.4f   (car-edge band: 256 %.4f | LSFG4 %.4f | flow smooth %.4f)\n",
+                        S, e256, eDef, eS5, eS10, eS10F, b256, bDef, bFlow);
+            sum256 += e256; sumDef += eDef; sumBest += eS10F;
+            CHECK(bFlow < b256 * 1.05f, "flow smoothing must not smear motion boundaries");
+        }
+        hooks.ForceVariantsForTesting(false, false);
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f);
+        CHECK(sumDef < sum256, "LSFG4 must beat Shader 256 on noisy fast motion");
+        CHECK(sumBest < sum256 * 0.9f, "flow smoothing must cut fast-motion error by > 10%");
     }
 
     // Scene-cut detector: identical / panned frames -> no cut; unrelated frames -> cut.
@@ -819,6 +1289,47 @@ void TestSrvCache(WarpEnv& env) {
     std::puts("[PASS] TestSrvCache");
 }
 
+void TestTelemetry(WarpEnv& env) {
+    wchar_t tmp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring dir = std::wstring(tmp) + L"lsmod_tel_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    auto& tel = lsmod::Telemetry::Instance();
+    tel.Configure(true, dir);
+    tel.SetAdapterDescription(L"WARP test adapter");
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    const int64_t frame = f.QuadPart / 60; // 60 Hz cadence
+    int64_t t = 1000;
+    for (int i = 0; i < 200; ++i) {           // ~3.3 s of frames, one 50 ms hitch
+        tel.OnDispatch(env.ctx.Get());
+        env.ctx->Flush();
+        tel.BeforePresent(env.ctx.Get());
+        const int64_t step = (i == 100) ? frame * 3 : frame;
+        tel.AfterPresent(t, t + f.QuadPart / 1000); // 1 ms inside Present
+        t += step;
+    }
+    tel.Configure(false, L"");
+    std::vector<uint8_t> bytes;
+    HANDLE h = CreateFileW((dir + L"\\telemetry.csv").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    std::string text;
+    if (h != INVALID_HANDLE_VALUE) {
+        char buf[8192];
+        DWORD r = 0;
+        while (ReadFile(h, buf, sizeof(buf), &r, nullptr) && r) text.append(buf, r);
+        CloseHandle(h);
+    }
+    DeleteFileW((dir + L"\\telemetry.csv").c_str());
+    RemoveDirectoryW(dir.c_str());
+    CHECK(text.find("adapter: WARP test adapter") != std::string::npos, "telemetry header with adapter");
+    CHECK(text.find("interval_p95_ms") != std::string::npos, "telemetry column header");
+    const size_t lines = static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
+    CHECK(lines >= 3, "telemetry must flush summary lines every ~2 s");
+    CHECK(text.find(",1,") != std::string::npos, "the injected hitch must be counted");
+    std::printf("       telemetry sample: %s", text.substr(text.find('\n', text.find("time,")) + 1).c_str());
+    std::puts("[PASS] TestTelemetry");
+}
+
 void TestWarpPipelines() {
     WarpEnv env;
     CHECK(CreateWarp(env), "WARP D3D11CreateDevice failed");
@@ -832,10 +1343,12 @@ void TestWarpPipelines() {
     CHECK(hooks.LSFG4()->IsReady(), "LSFG4 shaders failed compiling on WARP");
 
     TestHookReassertAfterMapRead(env);
+    TestTelemetry(env);
     TestSrvCache(env);
     HMODULE ori = LoadOriginalSteamLosslessDll(LOAD_LIBRARY_AS_DATAFILE);
     if (ori) {
         TestLs2AgainstRealLs1(env, ori);
+        TestLs2QualityVsGroundTruth(env, ori);
         TestLsfg4AgainstRealShader256(env, ori);
         FreeLibrary(ori);
     } else {
@@ -865,14 +1378,44 @@ void TestDelayImportHookOnLosslessDll() {
     std::puts("[PASS] TestDelayImportHookOnLosslessDll");
 }
 
+void TestCursorLockPreservation() {
+    const RECT vs{0, 0, 1920, 1080};
+    const RECT ls_rect{0, 0, 1920, 1080};
+    const RECT window{200, 100, 1480, 820};
+    CHECK(lsmod::IsGamePointCursorLock(RECT{640, 400, 641, 401}, ls_rect, vs), "1x1 right-drag lock must be preserved");
+    CHECK(lsmod::IsGamePointCursorLock(RECT{630, 390, 642, 402}, window, vs), "small lock inside window rect preserved");
+    CHECK(!lsmod::IsGamePointCursorLock(vs, ls_rect, vs), "no clip -> LS applies its rect");
+    CHECK(!lsmod::IsGamePointCursorLock(RECT{200, 100, 1480, 820}, ls_rect, vs), "large game clip -> LS rect wins (normal Clip Cursor)");
+    CHECK(!lsmod::IsGamePointCursorLock(RECT{10, 10, 11, 11}, window, vs), "point outside LS rect -> not a lock of this game");
+
+    HMODULE dll = LoadOriginalSteamLosslessDll(DONT_RESOLVE_DLL_REFERENCES);
+    if (dll) {
+        void* orig = nullptr;
+        const bool hooked = lsmod::PatchIatEntry(dll, "USER32.dll", "ClipCursor",
+                                                 reinterpret_cast<void*>(&ClipCursor), &orig);
+        CHECK(hooked, "Lossless.dll must import USER32!ClipCursor through its IAT");
+        FreeLibrary(dll);
+    }
+    std::puts("[PASS] TestCursorLockPreservation");
+}
+
 } // namespace
 
 int main() {
+    // Keep the suite's logs, telemetry and shader cache out of the user's real data directory.
+    {
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring dir = std::wstring(tmp) + L"lsmod_test_data";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        SetEnvironmentVariableW(L"LS2LSFG4_DATA_DIR", dir.c_str());
+    }
     TestAbiLayouts();
     TestSha256AndIniConfig();
     TestRealLosslessDllClassification();
     TestCaptureOptimizerAndPacing();
     TestVariantGating();
+    TestCursorLockPreservation();
     TestProxyApplySettingsAbi();
     TestWarpPipelines();
     TestDelayImportHookOnLosslessDll();

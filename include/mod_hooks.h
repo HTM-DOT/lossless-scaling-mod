@@ -29,6 +29,17 @@ inline constexpr int kVariantBitLsfg4 = 2;
 // Returns kVariantBit* flags for the profile currently being applied, or -1 if unknown.
 using VariantResolverFn = int (__cdecl*)();
 
+// Subset of the 33 ApplySettings arguments (REA-verified order) used for gating and telemetry.
+struct ApplySettingsArgs {
+    int scaling_mode = 0, scaling_type = 0, scaling_subtype = 0, sharpness = 0;
+    float scale_factor = 0.0f;
+    int frame_generation_type = 0, frame_generation_size = 0, frame_generation_mode = 0;
+    float frame_generation_multiplier = 0.0f, frame_generation_target = 0.0f;
+    int flow_scale = 0;
+    bool clip_cursor = false;
+    int sync_mode = 0, max_frame_latency = 0, capture_api = 0, queue_target = 0, gpu_id = 0;
+};
+
 struct DispatchSnapshot {
     ID3D11ComputeShader* shader = nullptr;
     ID3D11Buffer* cb0 = nullptr;
@@ -61,6 +72,7 @@ public:
     // ---- LS2 / LSFG 4 as separate options --------------------------------------------
     // Called from the ApplySettings proxy thunk (before forwarding to Lossless_ori.dll).
     void OnApplySettings(int scaling_type, int frame_generation_type);
+    void OnApplySettings(const ApplySettingsArgs& args);
     void SetVariantResolver(VariantResolverFn fn) { resolver_.store(fn, std::memory_order_release); }
     bool HasVariantResolver() const { return resolver_.load(std::memory_order_acquire) != nullptr; }
     bool Ls2Active() const { return ls2_active_.load(std::memory_order_acquire); }
