@@ -249,6 +249,27 @@ int wmain(int argc, wchar_t** argv) {
                          {fout.uav.Get()}, ow, oh); });
             std::printf("  LSFG 4 synthesis (+ scene cut)      : %6.3f ms per generated frame\n", t_fg4);
         }
+        // The path the INI defaults take in-game: SceneCut + SmoothFlow + SynthesisFast(Half).
+        auto smoothCs = g.FromHlsl(fg4, "CS_LSFG4_SmoothFlow");
+        auto fastCs = g.FromHlsl(fg4, "CS_LSFG4_SynthesisFast"), halfCs = g.FromHlsl(fg4, "CS_LSFG4_SynthesisFastHalf");
+        if (cut && smoothCs && fastCs && halfCs) {
+            auto sf0 = g.MakeTex(ow / 2, oh / 2, DXGI_FORMAT_R16G16B16A16_FLOAT), sf1 = g.MakeTex(ow / 2, oh / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            auto lh0 = g.MakeTex(ow / 2, oh / 2, DXGI_FORMAT_R8_UNORM), lh1 = g.MakeTex(ow / 2, oh / 2, DXGI_FORMAT_R8_UNORM);
+            Lsfg4Params pp{1.0f, 0.3f, 0.0f, 0.0f, 1.0f, {1.0f, 0, 0}}; // pad[0] = PreSmoothed
+            auto pb1 = g.MakeCb(&pp, sizeof(pp));
+            ID3D11Buffer* pcbs[] = {fb0.Get(), pb1.Get()};
+            c->CSSetConstantBuffers(0, 2, pcbs);
+            auto smooth = [&] { Dispatch(c, smoothCs.Get(), {c0.srv.Get(), c1.srv.Get(), fl0.srv.Get(), fl1.srv.Get()}, {sf0.uav.Get(), sf1.uav.Get()}, ow / 2, oh / 2); };
+            auto cutPass = [&] { Dispatch(c, cut.Get(), {c0.srv.Get(), c1.srv.Get()}, {cutUav.Get()}, 1, 1, 1); };
+            auto fast = [&](ID3D11ComputeShader* cs) {
+                Dispatch(c, cs, {c0.srv.Get(), c1.srv.Get(), sf0.srv.Get(), sf1.srv.Get(), lg.srv.Get(), cutSrv.Get(), lh0.srv.Get(), lh1.srv.Get()},
+                         {fout.uav.Get()}, ow, oh); };
+            const double t_smooth = g.Time(smooth), t_cut = g.Time(cutPass);
+            const double t_fast = g.Time([&] { fast(fastCs.Get()); }), t_half = g.Time([&] { fast(halfCs.Get()); });
+            const double t_path = g.Time([&] { cutPass(); smooth(); fast(halfCs.Get()); });
+            std::printf("    SmoothFlow %.3f | SceneCut %.3f | SynthesisFast %.3f | SynthesisFastHalf %.3f ms\n", t_smooth, t_cut, t_fast, t_half);
+            std::printf("  LSFG 4 in-game path (cut+smooth+half): %6.3f ms per generated frame\n", t_path);
+        }
         Unbind(c);
     }
     return 0;

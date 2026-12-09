@@ -1,4 +1,5 @@
 #include "mod_hooks.h"
+#include "shader_rewriter.h"
 
 #include "capture_opt.h"
 #include "telemetry.h"
@@ -31,6 +32,7 @@ constexpr size_t kSlotDevCheckFeatureSupport      = 33;
 
 constexpr size_t kSlotCtxDispatch                 = 41;
 constexpr size_t kSlotCtxCSSetShader              = 69;
+constexpr size_t kSlotCtxFlush                    = 111;
 
 constexpr size_t kSlotFactory2CreateSwapChainHwnd = 15;
 constexpr size_t kSlotSwapChainPresent            = 8;
@@ -75,8 +77,96 @@ PFN_CreateComputeShader     g_orig_CreateComputeShader     = nullptr;
 PFN_CheckFeatureSupport     g_orig_CheckFeatureSupport     = nullptr;
 PFN_Dispatch                g_orig_Dispatch                = nullptr;
 PFN_CSSetShader             g_orig_CSSetShader             = nullptr;
+using PFN_Flush = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+PFN_Flush                   g_orig_Flush                   = nullptr;
 PFN_CreateSwapChainForHwnd  g_orig_CreateSwapChainForHwnd  = nullptr;
 PFN_Present                 g_orig_Present                 = nullptr;
+
+// Originals keyed by (vtable, slot): every device / immediate context has its own heap vtable,
+// so a single process-global original calls the wrong device's function once LS owns two devices.
+// The g_orig_* globals above remain only as a fallback for vtables not in this table.
+struct SlotOriginal {
+    std::atomic<void**> vtable{nullptr}; // nullptr = free entry
+    size_t slot = 0;
+    std::atomic<void*> original{nullptr};
+    std::atomic<uint64_t> hooked{0};      // Dispatch slot only: calls seen by the hook
+    std::atomic<uint64_t> intercepted{0}; // Dispatch slot only: calls replaced by LS2/LSFG4
+};
+constexpr size_t kMaxSlotOriginals = 256;
+SlotOriginal g_slot_originals[kMaxSlotOriginals];
+std::atomic<size_t> g_slot_original_high{0};
+std::mutex g_slot_write_mutex;
+
+SlotOriginal* FindSlotEntry(void** vtable, size_t slot) {
+    if (!vtable) {
+        return nullptr;
+    }
+    const size_t n = g_slot_original_high.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        SlotOriginal& e = g_slot_originals[i];
+        if (e.vtable.load(std::memory_order_acquire) == vtable && e.slot == slot) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+void StoreOriginal(void** vtable, size_t slot, void* fn) {
+    if (!vtable || !fn) {
+        return;
+    }
+    std::lock_guard lock(g_slot_write_mutex);
+    if (SlotOriginal* e = FindSlotEntry(vtable, slot)) {
+        e->original.store(fn, std::memory_order_release);
+        return;
+    }
+    const size_t n = g_slot_original_high.load(std::memory_order_relaxed);
+    SlotOriginal* free_entry = nullptr;
+    for (size_t i = 0; i < n && !free_entry; ++i) {
+        if (!g_slot_originals[i].vtable.load(std::memory_order_relaxed)) {
+            free_entry = &g_slot_originals[i];
+        }
+    }
+    if (!free_entry) {
+        if (n >= kMaxSlotOriginals) {
+            return; // table full: the g_orig_* fallback still applies
+        }
+        free_entry = &g_slot_originals[n];
+    }
+    free_entry->slot = slot;
+    free_entry->original.store(fn, std::memory_order_relaxed);
+    free_entry->hooked.store(0, std::memory_order_relaxed);
+    free_entry->intercepted.store(0, std::memory_order_relaxed);
+    free_entry->vtable.store(vtable, std::memory_order_release); // publish last
+    if (free_entry == &g_slot_originals[n]) {
+        g_slot_original_high.store(n + 1, std::memory_order_release);
+    }
+}
+
+void ForgetVtableOriginals(void** vtable) {
+    if (!vtable) {
+        return;
+    }
+    std::lock_guard lock(g_slot_write_mutex);
+    const size_t n = g_slot_original_high.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i) {
+        if (g_slot_originals[i].vtable.load(std::memory_order_relaxed) == vtable) {
+            g_slot_originals[i].vtable.store(nullptr, std::memory_order_release);
+        }
+    }
+}
+
+template <typename Fn>
+Fn OrigFor(void* self, size_t slot, Fn fallback) {
+    if (self) {
+        if (SlotOriginal* e = FindSlotEntry(*reinterpret_cast<void***>(self), slot)) {
+            if (void* p = e->original.load(std::memory_order_acquire)) {
+                return reinterpret_cast<Fn>(p);
+            }
+        }
+    }
+    return fallback;
+}
 
 thread_local bool t_in_internal_d3d = false;
 std::atomic<DWORD> g_render_thread_id{0};
@@ -188,8 +278,8 @@ HRESULT CallOrigCreateBuffer(
     const D3D11_SUBRESOURCE_DATA* init,
     ID3D11Buffer** out_buf) {
     ScopedFlag guard(t_in_internal_d3d);
-    if (g_orig_CreateBuffer) {
-        return g_orig_CreateBuffer(device, desc, init, out_buf);
+    if (PFN_CreateBuffer fn = OrigFor(device, kSlotDevCreateBuffer, g_orig_CreateBuffer)) {
+        return fn(device, desc, init, out_buf);
     }
     return device->CreateBuffer(desc, init, out_buf);
 }
@@ -202,8 +292,8 @@ void CallOrigDispatch(
     UINT y,
     UINT z) {
     ScopedFlag guard(t_in_internal_d3d);
-    if (g_orig_Dispatch) {
-        g_orig_Dispatch(ctx, x, y, z);
+    if (PFN_Dispatch fn = OrigFor(ctx, kSlotCtxDispatch, g_orig_Dispatch)) {
+        fn(ctx, x, y, z);
         RearmContextHooks(ctx);
     } else {
         ctx->Dispatch(x, y, z);
@@ -390,6 +480,8 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     cfg.lsfg4_occlusion_fallback = std::clamp(ReadIniFloat(ini, L"LSFG4", L"OcclusionFallback", cfg.lsfg4_occlusion_fallback), 0.0f, 1.0f);
     cfg.lsfg4_logit_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"LogitSmoothing", cfg.lsfg4_logit_smoothing), 0.0f, 1.0f);
     cfg.lsfg4_flow_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"FlowSmoothing", cfg.lsfg4_flow_smoothing), 0.0f, 1.0f);
+    cfg.lsfg4_flow_capture_seconds = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCapture", 0, ini)), 0, 3600);
+    cfg.lsfg4_intel_performance_flow = GetPrivateProfileIntW(L"LSFG4", L"IntelPerformanceFlow", 0, ini) != 0;
 
     cfg.telemetry_enabled = GetPrivateProfileIntW(L"Telemetry", L"Enable", 1, ini) != 0;
     cfg.preserve_game_cursor_lock = GetPrivateProfileIntW(L"Cursor", L"PreserveGameLock", 1, ini) != 0;
@@ -397,6 +489,7 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     cfg.enable_waitable_swapchain = GetPrivateProfileIntW(L"Capture", L"EnableWaitableSwapchain", 0, ini) != 0;
     cfg.max_frame_latency = static_cast<uint32_t>(
         std::clamp<int>(GetPrivateProfileIntW(L"Capture", L"MaxFrameLatency", 1, ini), 1, 8));
+    cfg.intel_clamp_latency = GetPrivateProfileIntW(L"Capture", L"IntelClampLatency", 1, ini) != 0;
     return cfg;
 }
 
@@ -416,6 +509,7 @@ void RepatchSlot(void** vtable, size_t slot_index, void* hook_fn, void** orig_st
         return;
     }
     if (current) {
+        StoreOriginal(vtable, slot_index, current);
         InterlockedExchangePointer(orig_storage, current);
     }
     InterlockedExchangePointer(&vtable[slot_index], hook_fn);
@@ -441,29 +535,99 @@ void RearmContextHooks(ID3D11DeviceContext* ctx) {
         RepatchSlot(vtbl, kSlotCtxCSSetShader, reinterpret_cast<void*>(&ModHooks::Hooked_CSSetShader),
                     reinterpret_cast<void**>(&g_orig_CSSetShader));
     }
+    if (vtbl[kSlotCtxFlush] != reinterpret_cast<void*>(&ModHooks::Hooked_Flush)) {
+        RepatchSlot(vtbl, kSlotCtxFlush, reinterpret_cast<void*>(&ModHooks::Hooked_Flush),
+                    reinterpret_cast<void**>(&g_orig_Flush));
+    }
 }
 
 void ModHooks::ReassertHooks() {
     std::shared_lock lock(reassert_mutex_);
-    if (hooked_context_) {
-        void** ctx_vtbl = *reinterpret_cast<void***>(hooked_context_.Get());
-        if (ctx_vtbl[kSlotCtxDispatch] != reinterpret_cast<void*>(&Hooked_Dispatch) ||
-            ctx_vtbl[kSlotCtxCSSetShader] != reinterpret_cast<void*>(&Hooked_CSSetShader)) {
-            RepatchSlot(ctx_vtbl, kSlotCtxDispatch, reinterpret_cast<void*>(&Hooked_Dispatch),
-                        reinterpret_cast<void**>(&g_orig_Dispatch));
-            RepatchSlot(ctx_vtbl, kSlotCtxCSSetShader, reinterpret_cast<void*>(&Hooked_CSSetShader),
-                        reinterpret_cast<void**>(&g_orig_CSSetShader));
-            reassert_count_.fetch_add(1, std::memory_order_relaxed);
+    for (const TrackedDevice& td : tracked_devices_) {
+        if (td.context) {
+            void** ctx_vtbl = *reinterpret_cast<void***>(td.context.Get());
+            if (ctx_vtbl[kSlotCtxDispatch] != reinterpret_cast<void*>(&Hooked_Dispatch) ||
+                ctx_vtbl[kSlotCtxCSSetShader] != reinterpret_cast<void*>(&Hooked_CSSetShader) ||
+                ctx_vtbl[kSlotCtxFlush] != reinterpret_cast<void*>(&Hooked_Flush)) {
+                RearmContextHooks(td.context.Get());
+                reassert_count_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (td.device) {
+            void** dev_vtbl = *reinterpret_cast<void***>(td.device.Get());
+            RepatchSlot(dev_vtbl, kSlotDevCreateBuffer, reinterpret_cast<void*>(&Hooked_CreateBuffer),
+                        reinterpret_cast<void**>(&g_orig_CreateBuffer));
+            RepatchSlot(dev_vtbl, kSlotDevCreateShaderResourceView, reinterpret_cast<void*>(&Hooked_CreateShaderResourceView),
+                        reinterpret_cast<void**>(&g_orig_CreateSRV));
+            RepatchSlot(dev_vtbl, kSlotDevCreateComputeShader, reinterpret_cast<void*>(&Hooked_CreateComputeShader),
+                        reinterpret_cast<void**>(&g_orig_CreateComputeShader));
         }
     }
-    if (hooked_device_) {
-        void** dev_vtbl = *reinterpret_cast<void***>(hooked_device_.Get());
-        RepatchSlot(dev_vtbl, kSlotDevCreateBuffer, reinterpret_cast<void*>(&Hooked_CreateBuffer),
-                    reinterpret_cast<void**>(&g_orig_CreateBuffer));
-        RepatchSlot(dev_vtbl, kSlotDevCreateShaderResourceView, reinterpret_cast<void*>(&Hooked_CreateShaderResourceView),
-                    reinterpret_cast<void**>(&g_orig_CreateSRV));
-        RepatchSlot(dev_vtbl, kSlotDevCreateComputeShader, reinterpret_cast<void*>(&Hooked_CreateComputeShader),
-                    reinterpret_cast<void**>(&g_orig_CreateComputeShader));
+}
+
+size_t ModHooks::TrackedContextCount() const {
+    std::shared_lock lock(reassert_mutex_);
+    return tracked_devices_.size();
+}
+
+uint64_t ModHooks::HookedDispatchCount(ID3D11DeviceContext* ctx) {
+    SlotOriginal* e = ctx ? FindSlotEntry(*reinterpret_cast<void***>(ctx), kSlotCtxDispatch) : nullptr;
+    return e ? e->hooked.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t ModHooks::InterceptedDispatchCount(ID3D11DeviceContext* ctx) {
+    SlotOriginal* e = ctx ? FindSlotEntry(*reinterpret_cast<void***>(ctx), kSlotCtxDispatch) : nullptr;
+    return e ? e->intercepted.load(std::memory_order_relaxed) : 0;
+}
+
+// Drops devices Lossless.dll has released (only our references keep them alive), logs their
+// per-device dispatch counters and frees their vtable originals. Mirrors the Steam build.
+void ModHooks::PruneReleasedDevicesLocked(ID3D11Device* keep, std::vector<TrackedDevice>& released) {
+    constexpr size_t kMaxImplicitContexts = 8;
+    size_t implicit = 0;
+    for (const TrackedDevice& td : tracked_devices_) {
+        implicit += td.explicit_context ? 0 : 1;
+    }
+    for (auto it = tracked_devices_.begin(); it != tracked_devices_.end();) {
+        bool drop = false;
+        if (it->device.Get() != keep) {
+            if (it->explicit_context) {
+                // Our ComPtr is the last reference: LS has released this device.
+                drop = !it->context || (it->context->AddRef(), it->context->Release() == 1);
+            } else if (implicit > kMaxImplicitContexts) {
+                drop = true; // no way to tell if LS still uses it: cap the list, oldest first
+                --implicit;
+            }
+        }
+        if (!drop) {
+            ++it;
+            continue;
+        }
+        LogMessage(L"INFO", L"Device released: %ls, dispatches hooked=%llu, replaced by LS2/LSFG4=%llu",
+                   it->adapter.c_str(), static_cast<unsigned long long>(HookedDispatchCount(it->context.Get())),
+                   static_cast<unsigned long long>(InterceptedDispatchCount(it->context.Get())));
+        released.push_back(std::move(*it));
+        it = tracked_devices_.erase(it);
+    }
+    // Forget originals of vtables no remaining device uses (heap vtables can be reused).
+    auto in_use = [&](void** vtbl) {
+        for (const TrackedDevice& td : tracked_devices_) {
+            if ((td.context && *reinterpret_cast<void***>(td.context.Get()) == vtbl) ||
+                (td.device && *reinterpret_cast<void***>(td.device.Get()) == vtbl)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const TrackedDevice& td : released) {
+        void** ctx_vtbl = td.context ? *reinterpret_cast<void***>(td.context.Get()) : nullptr;
+        void** dev_vtbl = td.device ? *reinterpret_cast<void***>(td.device.Get()) : nullptr;
+        if (ctx_vtbl && !in_use(ctx_vtbl)) {
+            ForgetVtableOriginals(ctx_vtbl);
+        }
+        if (dev_vtbl && !in_use(dev_vtbl)) {
+            ForgetVtableOriginals(dev_vtbl);
+        }
     }
 }
 
@@ -480,6 +644,9 @@ bool PatchVtableSlot(void** vtable, size_t slot_index, void* hook_fn, void** out
         return false;
     }
     void* prev = InterlockedExchangePointer(&vtable[slot_index], hook_fn);
+    if (prev != hook_fn) {
+        StoreOriginal(vtable, slot_index, prev);
+    }
     if (out_original && *out_original == nullptr && prev != hook_fn) {
         *out_original = prev;
     }
@@ -688,12 +855,12 @@ void ModHooks::Shutdown() {
         std::unique_lock lock(ctx_mutex_);
         active_cs_.clear();
     }
+    std::vector<TrackedDevice> released;
     {
         std::unique_lock lock(reassert_mutex_);
-        hooked_context_.Reset();
-        hooked_device_.Reset();
+        released.swap(tracked_devices_);
     }
-    initialized_ = false;
+    initialized_ = false; // released devices drop their references here, outside the lock
 }
 
 void ModHooks::OnApplySettings(int scaling_type, int frame_generation_type) {
@@ -809,15 +976,28 @@ bool ModHooks::AttachToDevice(ID3D11Device* device, ID3D11DeviceContext* context
     // invalidated here: caches are keyed per device and pipelines re-bind lazily to the device
     // of the context that actually dispatches.
     current_device_.store(device, std::memory_order_release);
+    std::wstring adapter_name = L"unknown adapter";
+    uint32_t vendor_id = 0;
     {
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
         Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
         DXGI_ADAPTER_DESC desc{};
         if (SUCCEEDED(device->QueryInterface(IID_IDXGIDevice, reinterpret_cast<void**>(dxgi.GetAddressOf()))) &&
             SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && SUCCEEDED(adapter->GetDesc(&desc))) {
+            adapter_name = desc.Description;
+            vendor_id = desc.VendorId;
+            Telemetry::Instance().SetAdapterDescription(desc.Description);
             LogMessage(L"INFO", L"D3D11 device on adapter: %ls (vendor 0x%04X, %llu MB dedicated)", desc.Description,
                        desc.VendorId, static_cast<unsigned long long>(desc.DedicatedVideoMemory >> 20));
-            Telemetry::Instance().SetAdapterDescription(desc.Description);
+            if (vendor_id == 0x8086) {
+                // Intel iGPU drives the panel on Optimus laptops: keep its DXGI queue as short as
+                // the configured MaxFrameLatency (min 1), as the Steam build does.
+                Microsoft::WRL::ComPtr<IDXGIDevice1> dxgi1;
+                const UINT latency = std::max<UINT>(1u, config_.max_frame_latency);
+                if (SUCCEEDED(dxgi.As(&dxgi1)) && SUCCEEDED(dxgi1->SetMaximumFrameLatency(latency))) {
+                    LogMessage(L"INFO", L"Intel Iris Xe: SetMaximumFrameLatency(%u) applied.", latency);
+                }
+            }
         }
     }
 
@@ -831,18 +1011,33 @@ bool ModHooks::AttachToDevice(ID3D11Device* device, ID3D11DeviceContext* context
     PatchVtableSlot(dev_vtbl, kSlotDevCheckFeatureSupport, reinterpret_cast<void*>(&Hooked_CheckFeatureSupport),
                     reinterpret_cast<void**>(&g_orig_CheckFeatureSupport));
 
+    const bool explicit_context = context != nullptr;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> imm_ctx;
     if (!context) {
         device->GetImmediateContext(imm_ctx.GetAddressOf());
         context = imm_ctx.Get();
     }
     if (context) {
+        std::vector<TrackedDevice> released; // destroyed after the lock is dropped
+        size_t tracked = 0;
         {
             std::unique_lock lock(reassert_mutex_);
-            hooked_device_ = device;
-            hooked_context_ = context;
+            PruneReleasedDevicesLocked(device, released);
+            auto it = std::find_if(tracked_devices_.begin(), tracked_devices_.end(),
+                                   [&](const TrackedDevice& td) { return td.device.Get() == device; });
+            if (it == tracked_devices_.end()) {
+                it = tracked_devices_.emplace(tracked_devices_.end());
+                it->device = device;
+            }
+            it->context = context;
+            it->explicit_context = it->explicit_context || explicit_context;
+            it->adapter = adapter_name;
+            it->vendor_id = vendor_id;
+            tracked = tracked_devices_.size();
         }
         ReassertHooks();
+        LogMessage(L"INFO", L"Hooks armed on %ls (context %p); tracking %zu device(s)", adapter_name.c_str(),
+                   static_cast<void*>(context), tracked);
     }
 
     // Also attach DXGI factory CreateSwapChainForHwnd if retrievable via IDXGIDevice
@@ -970,6 +1165,60 @@ void WriteWholeFileAtomic(const std::wstring& path, const void* data, size_t siz
     else DeleteFileW(tmp.c_str());
 }
 
+// D3DCompile with a memory + on-disk cache. Key = SHA-256(source, entry, profile, flags, tag).
+HRESULT CompileCachedHlslBlob(const std::vector<uint8_t>& source, const char* source_name, const char* entry_point,
+                              const char* cache_tag, std::vector<uint8_t>& out_blob) {
+    out_blob.clear();
+    if (source.empty()) {
+        return E_INVALIDARG;
+    }
+    const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
+    std::vector<uint8_t> keyed(source);
+    const std::string suffix = std::string("|") + entry_point + "|cs_5_0|" + std::to_string(flags) + "|" + cache_tag;
+    keyed.insert(keyed.end(), suffix.begin(), suffix.end());
+    const std::string key = Sha256ToHex(ComputeSha256(keyed));
+
+    {
+        std::lock_guard lock(g_blob_mutex);
+        auto it = g_blob_cache.find(key);
+        if (it != g_blob_cache.end()) {
+            out_blob = it->second;
+            return S_OK;
+        }
+    }
+
+    const std::wstring dir = ShaderCacheDir();
+    const std::wstring cso = dir.empty() ? L"" : dir + L"\\" + std::wstring(key.begin(), key.end()) + L".cso";
+    std::vector<uint8_t> blob;
+    if (!cso.empty() && ReadWholeFile(cso, blob) && IsValidDxbcHeader(blob)) {
+        std::lock_guard lock(g_blob_mutex);
+        g_blob_cache[key] = blob;
+        out_blob = std::move(blob);
+        return S_OK;
+    }
+
+    Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
+    const HRESULT hr = D3DCompile(source.data(), source.size(), source_name, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                  entry_point, "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
+    if (FAILED(hr)) {
+        if (errors && errors->GetBufferPointer()) {
+            LogMessage(L"ERR", L"HLSL compile failed (%S): %S", entry_point,
+                       static_cast<const char*>(errors->GetBufferPointer()));
+        }
+        return hr;
+    }
+    const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
+    out_blob.assign(bytes, bytes + code->GetBufferSize());
+    if (!cso.empty()) {
+        CreateDirectoryW(dir.substr(0, dir.find_last_of(L'\\')).c_str(), nullptr);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        WriteWholeFileAtomic(cso, out_blob.data(), out_blob.size());
+    }
+    std::lock_guard lock(g_blob_mutex);
+    g_blob_cache[key] = out_blob;
+    return S_OK;
+}
+
 } // namespace
 
 HRESULT ModHooks::CompileComputeShaderFromFile(
@@ -981,8 +1230,6 @@ HRESULT ModHooks::CompileComputeShaderFromFile(
     if (!device || !file_path || !entry_point || !out_shader) {
         return E_INVALIDARG;
     }
-    const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
-
     auto create = [&](const void* code, size_t size) -> HRESULT {
         ScopedFlag guard(t_in_internal_d3d);
         if (g_orig_CreateComputeShader) {
@@ -994,6 +1241,7 @@ HRESULT ModHooks::CompileComputeShaderFromFile(
     std::vector<uint8_t> source;
     if (defines != nullptr || !ReadWholeFile(file_path, source)) {
         // Uncacheable request (or unreadable file): plain compile.
+        const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
         Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
         const HRESULT hr = D3DCompileFromFile(file_path, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry_point,
                                               "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
@@ -1006,55 +1254,25 @@ HRESULT ModHooks::CompileComputeShaderFromFile(
         }
         return create(code->GetBufferPointer(), code->GetBufferSize());
     }
-
-    std::vector<uint8_t> keyed(source);
-    const std::string suffix = std::string("|") + entry_point + "|cs_5_0|" + std::to_string(flags) + "|lsmod-cache-v1";
-    keyed.insert(keyed.end(), suffix.begin(), suffix.end());
-    const std::string key = Sha256ToHex(ComputeSha256(keyed));
-
-    {
-        std::lock_guard lock(g_blob_mutex);
-        auto it = g_blob_cache.find(key);
-        if (it != g_blob_cache.end()) {
-            return create(it->second.data(), it->second.size());
-        }
-    }
-
-    const std::wstring dir = ShaderCacheDir();
-    const std::wstring cso = dir.empty() ? L"" : dir + L"\\" + std::wstring(key.begin(), key.end()) + L".cso";
-    std::vector<uint8_t> blob;
-    if (!cso.empty() && ReadWholeFile(cso, blob) && IsValidDxbcHeader(blob)) {
-        const HRESULT hr = create(blob.data(), blob.size());
-        if (SUCCEEDED(hr)) {
-            std::lock_guard lock(g_blob_mutex);
-            g_blob_cache[key] = std::move(blob);
-            return hr;
-        }
-    }
-
     char narrow_path[MAX_PATH * 2]{};
     WideCharToMultiByte(CP_ACP, 0, file_path, -1, narrow_path, sizeof(narrow_path), nullptr, nullptr);
-    Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
-    const HRESULT hr = D3DCompile(source.data(), source.size(), narrow_path, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                  entry_point, "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
+    std::vector<uint8_t> blob;
+    const HRESULT hr = CompileCachedHlslBlob(source, narrow_path, entry_point, "lsmod-cache-v1", blob);
     if (FAILED(hr)) {
-        if (errors && errors->GetBufferPointer()) {
-            LogMessage(L"ERR", L"HLSL compile failed (%S): %S", entry_point,
-                       static_cast<const char*>(errors->GetBufferPointer()));
-        }
         return hr;
     }
-    const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
-    std::vector<uint8_t> compiled(bytes, bytes + code->GetBufferSize());
-    if (!cso.empty()) {
-        CreateDirectoryW(dir.substr(0, dir.find_last_of(L'\\')).c_str(), nullptr);
-        CreateDirectoryW(dir.c_str(), nullptr);
-        WriteWholeFileAtomic(cso, compiled.data(), compiled.size());
+    return create(blob.data(), blob.size());
+}
+
+uint32_t ModHooks::DeviceVendorId(ID3D11Device* device) {
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf()))) &&
+        SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && SUCCEEDED(adapter->GetDesc(&desc))) {
+        return desc.VendorId;
     }
-    const HRESULT created = create(compiled.data(), compiled.size());
-    std::lock_guard lock(g_blob_mutex);
-    g_blob_cache[key] = std::move(compiled);
-    return created;
+    return 0;
 }
 
 HRESULT WINAPI ModHooks::Hooked_D3D11CreateDevice(
@@ -1085,13 +1303,47 @@ HRESULT STDMETHODCALLTYPE ModHooks::Hooked_CreateComputeShader(
     SIZE_T BytecodeLength,
     ID3D11ClassLinkage* pClassLinkage,
     ID3D11ComputeShader** ppComputeShader) {
-    HRESULT hr = g_orig_CreateComputeShader
-        ? g_orig_CreateComputeShader(self, pShaderBytecode, BytecodeLength, pClassLinkage, ppComputeShader)
-        : E_FAIL;
+    PFN_CreateComputeShader orig = OrigFor(self, kSlotDevCreateComputeShader, g_orig_CreateComputeShader);
+    if (!orig) {
+        return E_FAIL;
+    }
+    const bool track = !t_in_internal_d3d && ppComputeShader && pShaderBytecode && BytecodeLength > 0;
+    std::span<const uint8_t> bytes;
+    const KnownShaderEntry* entry = nullptr;
+    if (track) {
+        bytes = std::span<const uint8_t>(static_cast<const uint8_t*>(pShaderBytecode), BytecodeLength);
+        entry = ClassifyDxbcShader(bytes);
+    }
 
-    if (SUCCEEDED(hr) && !t_in_internal_d3d && ppComputeShader && *ppComputeShader && pShaderBytecode && BytecodeLength > 0) {
-        std::span<const uint8_t> bytes(static_cast<const uint8_t*>(pShaderBytecode), BytecodeLength);
-        const KnownShaderEntry* entry = ClassifyDxbcShader(bytes);
+    // Steam build: with LS2 active, LS1 Balanced passes are swapped for min16float rebuilds made
+    // from their own weights (P1 everywhere, P2/P3 on Intel). Any failure keeps the original.
+    HRESULT hr = E_FAIL;
+    bool rewritten = false;
+    ModHooks& hooks = ModHooks::Instance();
+    if (entry && !pClassLinkage && hooks.Ls2Active() &&
+        (entry->role == ShaderRole::LS1_Balanced_P1 || entry->role == ShaderRole::LS1_Balanced_P2 ||
+         entry->role == ShaderRole::LS1_Balanced_P3)) {
+        const uint32_t vendor = DeviceVendorId(self);
+        std::string hlsl, entry_point;
+        std::vector<uint8_t> blob;
+        if (TryGenerateLs1BalancedHlsl(entry->role, bytes, vendor == 0x8086, hlsl, entry_point) &&
+            SUCCEEDED(CompileCachedHlslBlob(std::vector<uint8_t>(hlsl.begin(), hlsl.end()), "rewriter.hlsl",
+                                            entry_point.c_str(), "lsmod-cache-v2", blob)) &&
+            !blob.empty()) {
+            hr = orig(self, blob.data(), blob.size(), nullptr, ppComputeShader);
+            if (SUCCEEDED(hr) && *ppComputeShader) {
+                rewritten = true;
+                hooks.shader_rewrite_count_.fetch_add(1, std::memory_order_relaxed);
+                LogMessage(L"INFO", L"Shader rewrite -> %S (id=%u, vendor=0x%04X)", entry_point.c_str(),
+                           static_cast<unsigned>(entry->resource_id), vendor);
+            }
+        }
+    }
+    if (!rewritten) {
+        hr = orig(self, pShaderBytecode, BytecodeLength, pClassLinkage, ppComputeShader);
+    }
+
+    if (SUCCEEDED(hr) && track && *ppComputeShader) {
         if (entry) {
             TrackedShader ts{};
             ts.entry = entry;
@@ -1123,9 +1375,8 @@ HRESULT STDMETHODCALLTYPE ModHooks::Hooked_CreateBuffer(
             return S_OK;
         }
     }
-    return g_orig_CreateBuffer
-        ? g_orig_CreateBuffer(self, pDesc, pInitialData, ppBuffer)
-        : E_FAIL;
+    PFN_CreateBuffer orig = OrigFor(self, kSlotDevCreateBuffer, g_orig_CreateBuffer);
+    return orig ? orig(self, pDesc, pInitialData, ppBuffer) : E_FAIL;
 }
 
 HRESULT STDMETHODCALLTYPE ModHooks::Hooked_CreateShaderResourceView(
@@ -1136,14 +1387,14 @@ HRESULT STDMETHODCALLTYPE ModHooks::Hooked_CreateShaderResourceView(
     ModHooks& hooks = ModHooks::Instance();
     if (!t_in_internal_d3d) {
         hooks.ReassertHooks(); // DD/WGC AcquireFrame creates an SRV every captured frame
+        Telemetry::Instance().OnCaptureSrv();
     }
     if (!t_in_internal_d3d && hooks.capture_ && hooks.config_.enable_capture_opt) {
         ScopedFlag guard(t_in_internal_d3d);
         return hooks.capture_->GetOrCreateCachedSrv(self, pResource, pDesc, ppSRView);
     }
-    return g_orig_CreateSRV
-        ? g_orig_CreateSRV(self, pResource, pDesc, ppSRView)
-        : E_FAIL;
+    PFN_CreateSRV orig = OrigFor(self, kSlotDevCreateShaderResourceView, g_orig_CreateSRV);
+    return orig ? orig(self, pResource, pDesc, ppSRView) : E_FAIL;
 }
 
 HRESULT STDMETHODCALLTYPE ModHooks::Hooked_CheckFeatureSupport(
@@ -1151,9 +1402,8 @@ HRESULT STDMETHODCALLTYPE ModHooks::Hooked_CheckFeatureSupport(
     D3D11_FEATURE Feature,
     void* pFeatureSupportData,
     UINT FeatureSupportDataSize) {
-    HRESULT hr = g_orig_CheckFeatureSupport
-        ? g_orig_CheckFeatureSupport(self, Feature, pFeatureSupportData, FeatureSupportDataSize)
-        : E_FAIL;
+    PFN_CheckFeatureSupport orig = OrigFor(self, kSlotDevCheckFeatureSupport, g_orig_CheckFeatureSupport);
+    HRESULT hr = orig ? orig(self, Feature, pFeatureSupportData, FeatureSupportDataSize) : E_FAIL;
 
     if (SUCCEEDED(hr) &&
         ModHooks::Instance().config_.force_min16f_nvidia &&
@@ -1177,8 +1427,21 @@ void STDMETHODCALLTYPE ModHooks::Hooked_CSSetShader(
         std::unique_lock lock(ModHooks::Instance().ctx_mutex_);
         ModHooks::Instance().active_cs_[self] = pComputeShader;
     }
-    if (g_orig_CSSetShader) {
-        g_orig_CSSetShader(self, pComputeShader, ppClassInstances, NumClassInstances);
+    if (PFN_CSSetShader orig = OrigFor(self, kSlotCtxCSSetShader, g_orig_CSSetShader)) {
+        orig(self, pComputeShader, ppClassInstances, NumClassInstances);
+        RearmContextHooks(self);
+    }
+}
+
+void STDMETHODCALLTYPE ModHooks::Hooked_Flush(ID3D11DeviceContext* self) {
+    if (!self) {
+        return;
+    }
+    if (!t_in_internal_d3d) {
+        Telemetry::Instance().OnFlush(self);
+    }
+    if (PFN_Flush orig = OrigFor(self, kSlotCtxFlush, g_orig_Flush)) {
+        orig(self);
         RearmContextHooks(self);
     }
 }
@@ -1188,8 +1451,12 @@ void STDMETHODCALLTYPE ModHooks::Hooked_Dispatch(
     UINT ThreadGroupCountX,
     UINT ThreadGroupCountY,
     UINT ThreadGroupCountZ) {
+    SlotOriginal* slot = self ? FindSlotEntry(*reinterpret_cast<void***>(self), kSlotCtxDispatch) : nullptr;
     if (!t_in_internal_d3d && self) {
         g_render_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        if (slot) {
+            slot->hooked.fetch_add(1, std::memory_order_relaxed);
+        }
         Telemetry::Instance().OnDispatch(self);
 
         ID3D11ComputeShader* bound_cs = nullptr;
@@ -1211,19 +1478,23 @@ void STDMETHODCALLTYPE ModHooks::Hooked_Dispatch(
             ScopedFlag guard(t_in_internal_d3d);
             TrackedShader ts{};
             ts.entry = entry;
-            if (hooks.ls2_ && hooks.Ls2Active() &&
-                hooks.ls2_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) {
-                return;
-            }
-            if (hooks.lsfg4_ && hooks.Lsfg4Active() &&
-                hooks.lsfg4_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) {
+            if ((hooks.ls2_ && hooks.Ls2Active() &&
+                 hooks.ls2_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) ||
+                (hooks.lsfg4_ && hooks.Lsfg4Active() &&
+                 hooks.lsfg4_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))) {
+                if (slot) {
+                    slot->intercepted.fetch_add(1, std::memory_order_relaxed);
+                }
                 return;
             }
         }
     }
 
-    if (g_orig_Dispatch) {
-        g_orig_Dispatch(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+    PFN_Dispatch orig = (slot && slot->original.load(std::memory_order_acquire))
+        ? reinterpret_cast<PFN_Dispatch>(slot->original.load(std::memory_order_acquire))
+        : g_orig_Dispatch;
+    if (orig) {
+        orig(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
         RearmContextHooks(self);
     }
 }
@@ -1273,17 +1544,22 @@ HRESULT STDMETHODCALLTYPE ModHooks::Hooked_Present(
     if (!tel.Enabled()) {
         return g_orig_Present ? g_orig_Present(self, SyncInterval, Flags) : E_FAIL;
     }
-    {
-        std::shared_lock lock(hooks.reassert_mutex_);
-        tel.BeforePresent(hooks.hooked_context_.Get());
+    // Telemetry follows the device that owns this swap chain (LS may own several devices).
+    Microsoft::WRL::ComPtr<ID3D11Device> sc_device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> sc_context;
+    if (SUCCEEDED(self->GetDevice(IID_PPV_ARGS(sc_device.GetAddressOf()))) && sc_device) {
+        sc_device->GetImmediateContext(sc_context.GetAddressOf());
     }
+    tel.BeforePresent(sc_context.Get());
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
     const HRESULT hr = g_orig_Present ? g_orig_Present(self, SyncInterval, Flags) : E_FAIL;
     QueryPerformanceCounter(&t1);
     tel.SetCounters(hooks.ls2_ ? hooks.ls2_->ReconstructCount() : 0,
                     hooks.lsfg4_ ? hooks.lsfg4_->SynthesisDispatchCount() : 0,
-                    hooks.ActiveVariantBits());
+                    hooks.ActiveVariantBits(),
+                    HookedDispatchCount(sc_context.Get()),
+                    InterceptedDispatchCount(sc_context.Get()));
     tel.AfterPresent(t0.QuadPart, t1.QuadPart);
     return hr;
 }

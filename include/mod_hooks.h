@@ -7,7 +7,9 @@
 #include <atomic>
 #include <memory>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "lossless_types.h"
 
@@ -90,6 +92,12 @@ public:
     // (it rebuilds the immediate-context table after a blocking Map(READ)). Cheap; called
     // from Present / CreateBuffer / CreateShaderResourceView hooks.
     void ReassertHooks();
+    size_t TrackedContextCount() const;
+    // Per-context-vtable counters (what the Steam build logs on "Device released").
+    static uint64_t HookedDispatchCount(ID3D11DeviceContext* ctx);
+    static uint64_t InterceptedDispatchCount(ID3D11DeviceContext* ctx);
+    static uint32_t DeviceVendorId(ID3D11Device* device);
+    uint64_t ShaderRewriteCount() const { return shader_rewrite_count_.load(std::memory_order_relaxed); }
     uint64_t ReassertCount() const { return reassert_count_.load(std::memory_order_relaxed); }
 
     const TrackedShader* LookupShader(ID3D11ComputeShader* cs) const;
@@ -150,6 +158,8 @@ public:
         ID3D11ClassInstance* const* ppClassInstances,
         UINT NumClassInstances);
 
+    static void STDMETHODCALLTYPE Hooked_Flush(ID3D11DeviceContext* self);
+
     static void STDMETHODCALLTYPE Hooked_Dispatch(
         ID3D11DeviceContext* self,
         UINT ThreadGroupCountX,
@@ -190,10 +200,21 @@ private:
     std::atomic<bool> lsfg4_active_{false};
     std::atomic<ID3D11Device*> current_device_{nullptr};
 
+    // Lossless.dll can own several devices at once (scaling device + cross-adapter capture
+    // device); every one keeps its hooks re-asserted.
+    struct TrackedDevice {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+        std::wstring adapter;
+        uint32_t vendor_id = 0;
+        bool explicit_context = false; // context came from D3D11CreateDevice (LS holds its own ref)
+    };
+    void PruneReleasedDevicesLocked(ID3D11Device* keep, std::vector<TrackedDevice>& released);
+
     mutable std::shared_mutex reassert_mutex_;
-    Microsoft::WRL::ComPtr<ID3D11Device> hooked_device_;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> hooked_context_;
+    std::vector<TrackedDevice> tracked_devices_;
     std::atomic<uint64_t> reassert_count_{0};
+    std::atomic<uint64_t> shader_rewrite_count_{0};
 
     std::unique_ptr<LS2Pipeline> ls2_;
     std::unique_ptr<LSFG4Pipeline> lsfg4_;

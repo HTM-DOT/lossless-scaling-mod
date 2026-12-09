@@ -143,7 +143,7 @@ struct alignas(16) LSFG4ParamsCB {
     float OcclusionFallback;  // Blend toward nearest real frame where BOTH candidate flows are inconsistent [0..1]
     float LogitSmoothing;     // Spatial smoothing of candidate confidence [0..1]
     float FlowSmoothing;      // Edge-preserving (bilateral) smoothing of the flow vectors [0..1]
-    float Pad0;
+    float PreSmoothed;        // 1.0 when CS_LSFG4_SmoothFlow already filtered t2/t3 this frame
     float Pad1;
     float Pad2;
 };
@@ -212,9 +212,13 @@ struct ModConfig {
     float lsfg4_occlusion_fallback = 0.0f;
     float lsfg4_logit_smoothing = 0.0f; // measured: ~1% gain for 16 extra samples; flow smoothing does the work
     float lsfg4_flow_smoothing = 1.0f;
+    int lsfg4_flow_capture_seconds = 0; // >0: dump one generated frame every N s (debug, no hotkey needed)
 
     bool telemetry_enabled = true;
     bool preserve_game_cursor_lock = true; // keep a game's point lock (right-drag camera) when LS ClipCursor is on
+    // Intel iGPU (panel on Optimus laptops), applied before ApplySettings is forwarded:
+    bool lsfg4_intel_performance_flow = false; // true: LSFG 4 forces LSFG 3.1's cheaper Performance flow (280..302) on Intel
+    bool intel_clamp_latency = true;          // clamp LS's MaxFrameLatency to Capture.MaxFrameLatency
     std::wstring shader_directory;
 
     bool Ls2Possible() const { return ls2_mode != PipelineMode::Off; }

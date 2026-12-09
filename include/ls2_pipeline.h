@@ -15,7 +15,10 @@ namespace lsmod {
 // - Detail residual: either LS1's own trained CNN passes run untouched (Balanced: 147..161,
 //   Performance: 141..145) or the single fused TGSM pass CS_LS2_FusedDetail replaces them.
 // - Shader 146 is replaced by CS_LS2_Reconstruct: LS1-exact colour/geometry reconstruction plus
-//   edge-tangent anti-aliasing, deringing and optional sharpening.
+//   edge-tangent anti-aliasing, deringing and optional sharpening. Steam build variants:
+//   CS_LS2_ReconstructBilinear (Upscaler=bilinear), and for Upscaler=edge a two-pass split:
+//   CS_LS2_ReconstructFlat shades flat pixels and compacts edge pixels into a list that
+//   CS_LS2_ReconstructEdge (EdgeXe on Intel) shades through DispatchIndirect.
 class LS2Pipeline {
 public:
     explicit LS2Pipeline(const ModConfig& config);
@@ -52,6 +55,8 @@ private:
     void ResetResourcesUnlocked();
     void ShutdownUnlocked();
     bool UpdateParamsBuffer(ID3D11DeviceContext* ctx, float detail_gain);
+    bool EnsureEdgeCompactResourcesUnlocked(uint32_t max_pixels);
+    void ResetEdgeCompactResourcesUnlocked();
     bool UseFusedFor(ShaderRole role) const;
 
     ModConfig config_{};
@@ -62,6 +67,9 @@ private:
     bool has_fresh_residual_ = false;
     bool frame_uses_fused_ = false;
     bool frame_aa_ran_ = false;
+    bool params_dirty_ = true;
+    float last_detail_gain_ = -1.0f;
+    bool is_intel_ = false; // picks CS_LS2_ReconstructEdgeXe
     uint64_t reconstruct_count_ = 0;
     uint8_t frame_preset_ = 0;
     uint32_t cached_in_w_ = 0;
@@ -70,7 +78,20 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_fused_detail_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_reconstruct_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_reconstruct_bilinear_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_reconstruct_flat_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_reconstruct_edge_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_reconstruct_edge_xe_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_edge_aa_;
+
+    // Edge-pixel compaction: indirect args (4 x R32_UINT) + packed (x | y << 16) coordinates.
+    Microsoft::WRL::ComPtr<ID3D11Buffer> edge_args_buf_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> edge_args_srv_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> edge_args_uav_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> edge_coords_buf_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> edge_coords_srv_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> edge_coords_uav_;
+    uint32_t edge_coords_capacity_ = 0;
 
     // Input-resolution anti-aliased copy of LS's input (CS_LS2_EdgeAA output).
     Microsoft::WRL::ComPtr<ID3D11Texture2D> aa_tex_;

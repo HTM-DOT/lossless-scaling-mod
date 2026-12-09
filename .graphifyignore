@@ -1,0 +1,12 @@
+build/
+obj/
+bin/
+tools/bench/
+graphify-out/
+*.md
+*.ini
+*.json
+*.txt
+*.dll
+*.exe
+*.pdb

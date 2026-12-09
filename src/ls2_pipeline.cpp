@@ -37,6 +37,7 @@ bool LS2Pipeline::InitializeDevice(ID3D11Device* device, const std::wstring& sha
 bool LS2Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
     ShutdownUnlocked();
     device_ = device;
+    is_intel_ = ModHooks::DeviceVendorId(device) == 0x8086;
 
     const std::wstring hlsl_path = shader_dir_ + L"\\ls2_upscale.hlsl";
     struct Entry { const char* name; Microsoft::WRL::ComPtr<ID3D11ComputeShader>* cs; };
@@ -44,6 +45,10 @@ bool LS2Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
         {"CS_LS2_EdgeAA", &cs_edge_aa_},
         {"CS_LS2_FusedDetail", &cs_fused_detail_},
         {"CS_LS2_Reconstruct", &cs_reconstruct_},
+        {"CS_LS2_ReconstructBilinear", &cs_reconstruct_bilinear_},
+        {"CS_LS2_ReconstructFlat", &cs_reconstruct_flat_},
+        {"CS_LS2_ReconstructEdge", &cs_reconstruct_edge_},
+        {"CS_LS2_ReconstructEdgeXe", &cs_reconstruct_edge_xe_},
     };
     for (const Entry& e : entries) {
         const HRESULT hr = ModHooks::CompileComputeShaderFromFile(device, hlsl_path.c_str(), e.name, nullptr,
@@ -73,6 +78,8 @@ bool LS2Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
     samp.MaxLOD = D3D11_FLOAT32_MAX;
     device->CreateSamplerState(&samp, linear_clamp_sampler_.GetAddressOf());
 
+    params_dirty_ = true;
+    last_detail_gain_ = -1.0f;
     shaders_compiled_ = true;
     LogMessage(L"INFO", L"LS2: input AA + detail + edge-adaptive reconstruction ready.");
     return true;
@@ -132,12 +139,71 @@ void LS2Pipeline::ResetAaResourcesUnlocked() {
     frame_aa_ran_ = false;
 }
 
+bool LS2Pipeline::EnsureEdgeCompactResourcesUnlocked(uint32_t max_pixels) {
+    if (max_pixels == 0 || !device_) {
+        return false;
+    }
+    auto make = [&](UINT elements, UINT misc, Microsoft::WRL::ComPtr<ID3D11Buffer>& buf,
+                    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv,
+                    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>& uav) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = elements * 4u;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        bd.MiscFlags = misc;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32_UINT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.NumElements = elements;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_UINT;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = elements;
+        return SUCCEEDED(CallOrigCreateBuffer(device_.Get(), &bd, nullptr, buf.GetAddressOf())) &&
+               SUCCEEDED(device_->CreateShaderResourceView(buf.Get(), &sd, srv.GetAddressOf())) &&
+               SUCCEEDED(device_->CreateUnorderedAccessView(buf.Get(), &ud, uav.GetAddressOf()));
+    };
+    if (!edge_args_buf_ &&
+        !make(4, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, edge_args_buf_, edge_args_srv_, edge_args_uav_)) {
+        ResetEdgeCompactResourcesUnlocked();
+        return false;
+    }
+    if (edge_coords_buf_ && max_pixels <= edge_coords_capacity_) {
+        return true;
+    }
+    edge_coords_srv_.Reset();
+    edge_coords_uav_.Reset();
+    edge_coords_buf_.Reset();
+    edge_coords_capacity_ = 0;
+    if (!make(max_pixels, 0, edge_coords_buf_, edge_coords_srv_, edge_coords_uav_)) {
+        ResetEdgeCompactResourcesUnlocked();
+        return false;
+    }
+    edge_coords_capacity_ = max_pixels;
+    return true;
+}
+
+void LS2Pipeline::ResetEdgeCompactResourcesUnlocked() {
+    edge_coords_srv_.Reset();
+    edge_coords_uav_.Reset();
+    edge_coords_buf_.Reset();
+    edge_args_srv_.Reset();
+    edge_args_uav_.Reset();
+    edge_args_buf_.Reset();
+    edge_coords_capacity_ = 0;
+}
+
 void LS2Pipeline::ShutdownUnlocked() {
     ResetResourcesUnlocked();
     ResetAaResourcesUnlocked();
+    ResetEdgeCompactResourcesUnlocked();
     params_cb_.Reset();
     linear_clamp_sampler_.Reset();
     cs_edge_aa_.Reset();
+    cs_reconstruct_edge_xe_.Reset();
+    cs_reconstruct_edge_.Reset();
+    cs_reconstruct_flat_.Reset();
+    cs_reconstruct_bilinear_.Reset();
     cs_reconstruct_.Reset();
     cs_fused_detail_.Reset();
     device_.Reset();
@@ -148,6 +214,7 @@ void LS2Pipeline::OnResize() {
     std::lock_guard lock(mutex_);
     ResetResourcesUnlocked();
     ResetAaResourcesUnlocked();
+    ResetEdgeCompactResourcesUnlocked();
 }
 
 void LS2Pipeline::Shutdown() {
@@ -161,11 +228,13 @@ void LS2Pipeline::SetParamsForTesting(float sharpness, float deringing, float an
     config_.ls2_deringing = deringing;
     config_.ls2_antialiasing = antialiasing;
     config_.ls2_detail_strength = detail_strength;
+    params_dirty_ = true;
 }
 
 void LS2Pipeline::SetUpscaleModeForTesting(uint32_t mode) {
     std::lock_guard lock(mutex_);
     config_.ls2_upscale_mode = mode;
+    params_dirty_ = true;
 }
 
 void LS2Pipeline::SetDetailSourceForTesting(Ls2DetailSource source) {
@@ -174,6 +243,9 @@ void LS2Pipeline::SetDetailSourceForTesting(Ls2DetailSource source) {
 }
 
 bool LS2Pipeline::UpdateParamsBuffer(ID3D11DeviceContext* ctx, float detail_gain) {
+    if (!params_dirty_ && last_detail_gain_ == detail_gain) {
+        return true;
+    }
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (!ctx || !params_cb_ || FAILED(ctx->Map(params_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         return false;
@@ -187,6 +259,8 @@ bool LS2Pipeline::UpdateParamsBuffer(ID3D11DeviceContext* ctx, float detail_gain
     params.UpscaleMode = static_cast<float>(config_.ls2_upscale_mode);
     std::memcpy(mapped.pData, &params, sizeof(params));
     ctx->Unmap(params_cb_.Get(), 0);
+    params_dirty_ = false;
+    last_detail_gain_ = detail_gain;
     return true;
 }
 
@@ -250,7 +324,7 @@ bool LS2Pipeline::RunEdgeAaUnlocked(ID3D11DeviceContext* ctx, ID3D11ShaderResour
     ID3D11SamplerState* s0[] = {linear_clamp_sampler_.Get()};
     ctx->CSSetSamplers(0, 1, s0);
     ctx->CSSetShader(cs_edge_aa_.Get(), nullptr, 0);
-    CallOrigDispatch(ctx, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
+    CallOrigDispatch(ctx, (w + 15u) / 16u, (h + 15u) / 16u, 1u);
 
     ID3D11UnorderedAccessView* ru0[] = {orig_u0.Get()};
     ctx->CSSetUnorderedAccessViews(0, 1, ru0, nullptr);
@@ -426,13 +500,50 @@ bool LS2Pipeline::TryInterceptDispatch(
         ID3D11SamplerState* samps[] = {linear_clamp_sampler_.Get()};
         ctx->CSSetSamplers(0, 1, samps);
     }
-    ctx->CSSetShader(cs_reconstruct_.Get(), nullptr, 0);
+    // Edge mode: flat pixels in one pass, edge pixels compacted and shaded via DispatchIndirect.
+    const uint64_t max_pixels = static_cast<uint64_t>(tg_x) * tg_y * 256u;
+    if (config_.ls2_upscale_mode != 0 && cs_reconstruct_flat_ && cs_reconstruct_edge_ &&
+        max_pixels - 1u < 0x0FFFFFFFu && EnsureEdgeCompactResourcesUnlocked(static_cast<uint32_t>(max_pixels))) {
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> orig_t2, orig_t3;
+        ctx->CSGetShaderResources(2, 1, orig_t2.GetAddressOf());
+        ctx->CSGetShaderResources(3, 1, orig_t3.GetAddressOf());
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> orig_u1, orig_u2;
+        ctx->CSGetUnorderedAccessViews(1, 1, orig_u1.GetAddressOf());
+        ctx->CSGetUnorderedAccessViews(2, 1, orig_u2.GetAddressOf());
 
-    CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
+        ID3D11ShaderResourceView* null_t23[] = {nullptr, nullptr};
+        ctx->CSSetShaderResources(2, 2, null_t23);
+        const UINT zeros[4] = {};
+        ctx->ClearUnorderedAccessViewUint(edge_args_uav_.Get(), zeros);
+        ID3D11UnorderedAccessView* list_uavs[] = {edge_args_uav_.Get(), edge_coords_uav_.Get()};
+        ctx->CSSetUnorderedAccessViews(1, 2, list_uavs, nullptr);
+        ctx->CSSetShader(cs_reconstruct_flat_.Get(), nullptr, 0);
+        CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
+
+        ID3D11UnorderedAccessView* null_u12[] = {nullptr, nullptr};
+        ctx->CSSetUnorderedAccessViews(1, 2, null_u12, nullptr);
+        ID3D11ShaderResourceView* list_srvs[] = {edge_args_srv_.Get(), edge_coords_srv_.Get()};
+        ctx->CSSetShaderResources(2, 2, list_srvs);
+        ctx->CSSetShader(is_intel_ && cs_reconstruct_edge_xe_ ? cs_reconstruct_edge_xe_.Get() : cs_reconstruct_edge_.Get(),
+                         nullptr, 0);
+        ctx->DispatchIndirect(edge_args_buf_.Get(), 0);
+
+        ID3D11ShaderResourceView* restore_t[] = {orig_t0.Get(), orig_t1.Get(), orig_t2.Get(), orig_t3.Get()};
+        ctx->CSSetShaderResources(0, 4, restore_t);
+        ID3D11UnorderedAccessView* restore_u12[] = {orig_u1.Get(), orig_u2.Get()};
+        ctx->CSSetUnorderedAccessViews(1, 2, restore_u12, nullptr);
+    } else {
+        ID3D11ComputeShader* cs = cs_reconstruct_.Get();
+        if (config_.ls2_upscale_mode == 0 && cs_reconstruct_bilinear_) {
+            cs = cs_reconstruct_bilinear_.Get();
+        }
+        ctx->CSSetShader(cs, nullptr, 0);
+        CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
+        ID3D11ShaderResourceView* restore_t[] = {orig_t0.Get(), orig_t1.Get()};
+        ctx->CSSetShaderResources(0, 2, restore_t);
+    }
 
     // Restore Lossless.dll's bindings exactly (including a null s0).
-    ID3D11ShaderResourceView* restore_t[] = {orig_t0.Get(), orig_t1.Get()};
-    ctx->CSSetShaderResources(0, 2, restore_t);
     ID3D11Buffer* restore_b1[] = {orig_b1.Get()};
     ctx->CSSetConstantBuffers(1, 1, restore_b1);
     if (bound_own_sampler) {

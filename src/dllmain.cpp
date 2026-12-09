@@ -3,6 +3,10 @@
 
 #include <shlwapi.h>
 
+#include <dxgi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -136,8 +140,9 @@ void* ResolveLosslessExport(uint32_t index) {
 // Lossless_ori.dll!ApplySettings (0x18002be80, REA/Ghidra) only stores these into globals
 // (DAT_1800505c0 / DAT_180050578), so choosing the LS2/LSFG4 variant here is race-free.
 // regs = saved rcx, rdx, r8, r9 (args 1..4); entry_rsp = caller's stack at entry, so argument n
-// (n >= 5) lives at entry_rsp[n]. Only read here; the call is forwarded byte-for-byte.
-extern "C" void LsModPreApplySettings(const uint64_t* regs, const uint64_t* entry_rsp) {
+// (n >= 5) lives at entry_rsp[n]. On an Intel iGPU two stack arguments may be rewritten in place
+// before the call is forwarded (frame generation size, MaxFrameLatency), as the Steam build does.
+extern "C" void LsModPreApplySettings(const uint64_t* regs, uint64_t* entry_rsp) {
     EnsureModInitialized();
     lsmod::ApplySettingsArgs a{};
     auto i32 = [](uint64_t v) { return static_cast<int32_t>(v & 0xFFFFFFFFu); };
@@ -159,7 +164,34 @@ extern "C" void LsModPreApplySettings(const uint64_t* regs, const uint64_t* entr
     a.capture_api = i32(entry_rsp[23]);
     a.queue_target = i32(entry_rsp[24]);
     a.gpu_id = i32(entry_rsp[26]);
-    lsmod::ModHooks::Instance().OnApplySettings(a);
+    lsmod::ModHooks& hooks = lsmod::ModHooks::Instance();
+    hooks.OnApplySettings(a);
+    if ((!hooks.Ls2Active() && !hooks.Lsfg4Active()) || a.gpu_id < 0) {
+        return;
+    }
+    bool intel = false;
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))) &&
+        SUCCEEDED(factory->EnumAdapters1(static_cast<UINT>(a.gpu_id), adapter.GetAddressOf())) &&
+        SUCCEEDED(adapter->GetDesc1(&desc))) {
+        intel = desc.VendorId == 0x8086 && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0;
+    }
+    if (!intel) {
+        return;
+    }
+    const lsmod::ModConfig& cfg = hooks.Config();
+    auto set_i32 = [](uint64_t& slot, int32_t v) { slot = (slot & ~0xFFFFFFFFull) | static_cast<uint32_t>(v); };
+    if (hooks.Lsfg4Active() && cfg.lsfg4_intel_performance_flow && a.frame_generation_size == 0) {
+        set_i32(entry_rsp[10], 1);
+        lsmod::LogMessage(L"INFO", L"Intel Iris Xe: forcing LSFG 3.1 Performance flow backbone (280..302) for LSFG 4.");
+    }
+    const int32_t target = static_cast<int32_t>(std::max<uint32_t>(1u, cfg.max_frame_latency));
+    if (cfg.intel_clamp_latency && a.max_frame_latency <= 16 && target < a.max_frame_latency) {
+        set_i32(entry_rsp[20], target);
+        lsmod::LogMessage(L"INFO", L"Intel Iris Xe: clamping MaxFrameLatency %d -> %d.", a.max_frame_latency, target);
+    }
 }
 
 #if defined(__x86_64__) || defined(_M_X64)

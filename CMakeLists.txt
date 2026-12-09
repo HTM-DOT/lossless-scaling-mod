@@ -16,6 +16,7 @@ add_library(ls2_lsfg4_core STATIC
     src/lsfg4_pipeline.cpp
     src/capture_opt.cpp
     src/telemetry.cpp
+    src/shader_rewriter.cpp
 )
 
 target_include_directories(ls2_lsfg4_core PUBLIC
@@ -48,6 +49,7 @@ target_link_libraries(ls2_lsfg4_core PUBLIC
     dxguid
     d3dcompiler
     winmm
+    pdh
     uuid
     shlwapi
 )
