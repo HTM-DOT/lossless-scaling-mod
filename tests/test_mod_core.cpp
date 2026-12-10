@@ -214,6 +214,7 @@ void TestSha256AndIniConfig() {
     lsmod::ModConfig def = lsmod::LoadModConfigFromIni(ini_file);
     CHECK(def.ls2_mode == lsmod::PipelineMode::Option, "LS2 default mode must be Option");
     CHECK(def.lsfg4_mode == lsmod::PipelineMode::Option, "LSFG4 default mode must be Option");
+    CHECK(def.lsfg5_mode == lsmod::PipelineMode::Option, "LSFG5 default mode must be Option");
     CHECK(!def.enable_waitable_swapchain, "Waitable swapchain must default off");
     CHECK(def.ls2_sharpness == 0.0f, "LS2 sharpening must default off");
     CHECK(!lsmod::ModConfig{}.lsfg4_intel_performance_flow, "Intel must use LSFG 3.1's normal flow by default");
@@ -314,9 +315,17 @@ void TestVariantGating() {
     hooks.OnApplySettings(lsmod::kScalingTypeLS1, lsmod::kFrameGenLSFG3);
     CHECK(!hooks.Ls2Active() && hooks.Lsfg4Active(), "LS1 + LSFG 4 must keep LS1 vanilla");
 
+    g_resolver_bits = lsmod::kVariantBitLs2 | lsmod::kVariantBitLsfg5;
+    hooks.OnApplySettings(lsmod::kScalingTypeLS1, lsmod::kFrameGenLSFG3);
+    CHECK(hooks.Ls2Active() && hooks.Lsfg4Active() && hooks.Lsfg5Active() &&
+              hooks.ActiveVariantBits() == (lsmod::kVariantBitLs2 | lsmod::kVariantBitLsfg5),
+          "LS2 + LSFG 5 runs the LSFG pipeline as LSFG 5 and reports bit 4, not bit 2");
+    hooks.OnApplySettings(lsmod::kScalingTypeLS1, 2 /*LSFG2*/);
+    CHECK(!hooks.Lsfg4Active() && !hooks.Lsfg5Active(), "LSFG 5 must not leak onto LSFG 2.3");
+
     g_resolver_bits = -1;
     hooks.OnApplySettings(lsmod::kScalingTypeLS1, lsmod::kFrameGenLSFG3);
-    CHECK(!hooks.Ls2Active() && !hooks.Lsfg4Active(), "Unknown profile (-1) must fall back to vanilla");
+    CHECK(!hooks.Ls2Active() && !hooks.Lsfg4Active() && !hooks.Lsfg5Active(), "Unknown profile (-1) must fall back to vanilla");
 
     hooks.SetVariantResolver(nullptr);
     cfg.ls2_mode = lsmod::PipelineMode::Replace;
@@ -324,6 +333,11 @@ void TestVariantGating() {
     hooks.Initialize(cfg, nullptr);
     hooks.OnApplySettings(2, lsmod::kFrameGenLSFG3);
     CHECK(hooks.Ls2Active() && !hooks.Lsfg4Active(), "Replace/Off modes ignore the UI selection");
+    cfg.lsfg5_mode = lsmod::PipelineMode::Replace;
+    hooks.Initialize(cfg, nullptr);
+    CHECK(hooks.Lsfg4Active() && hooks.Lsfg5Active(), "[LSFG5] Mode=replace is active from start-up, even with LSFG 4 off");
+    hooks.OnApplySettings(2, lsmod::kFrameGenLSFG3);
+    CHECK(hooks.Lsfg5Active() && cfg.Lsfg4Possible(), "[LSFG5] Mode=replace ignores the UI selection");
     hooks.Shutdown();
     std::puts("[PASS] TestVariantGating");
 }
@@ -357,7 +371,7 @@ void TestProxyApplySettingsAbi() {
         auto build_at_least = reinterpret_cast<BOOL(__cdecl*)(uint32_t)>(GetProcAddress(h, "IsWindowsBuildAtLeast"));
         CHECK(reg && active && version && apply && refresh && build_at_least, "proxy exports missing");
         if (reg && active && version && apply && refresh && build_at_least) {
-            CHECK(version() == 2, "LsModGetApiVersion");
+            CHECK(version() == 3, "LsModGetApiVersion (3 = LSFG 5 entry)");
             reg(&TestResolver);
             g_resolver_bits = 3;
 
@@ -1194,6 +1208,7 @@ void TestLsfg4AgainstRealShader256(WarpEnv& env, HMODULE ori) {
                 const std::wstring dd = std::wstring(tmp) + L"lsmod_dump_" + std::to_wstring(GetCurrentProcessId());
                 fg->RequestDumpForTesting(dd, 1);
                 run_e();
+                fg->FlushDumpsForTesting(ctx);
                 const wchar_t* names[] = {L"frame0.dds", L"frame1.dds", L"flowA.dds", L"flowB.dds", L"logits.dds",
                                           L"output.dds", L"cb0.bin", L"cb1.bin"};
                 for (const wchar_t* nm : names) {
@@ -1252,6 +1267,7 @@ void TestLsfg4AgainstRealShader256(WarpEnv& env, HMODULE ori) {
                 CHECK(MaxAbsDiff(a_img, held) < 1e-3f, "truth capture: LS must get frame A again in place of B");
                 crop(f1e);
                 run_e();
+                fg->FlushDumpsForTesting(ctx);
                 for (const wchar_t* nm : {L"truth.dds", L"mid_lsfg4.dds", L"mid_256.dds", L"frame0.dds", L"output.dds"}) {
                     const std::wstring f = tdd + L"\\f00_" + nm;
                     WIN32_FILE_ATTRIBUTE_DATA fa{};
@@ -1279,6 +1295,30 @@ void TestLsfg4AgainstRealShader256(WarpEnv& env, HMODULE ori) {
                 CHECK(!mid256.empty() && MaxAbsDiff(mid256, van256) < 1e-5f, "mid_256 must equal the real Shader 256 on the raw flows");
                 const auto after = crop(srcB);
                 CHECK(MaxAbsDiff(after, a_img) > 1e-2f, "after the capture Crop must run normally again");
+
+                // FlowCaptureBurst=2: A, B, C, D, E -> LS gets A, A, C, C, E. (A, C) is dumped as f00_prev_
+                // with truth B, (C, E) as f00_ with truth D.
+                Tex srcD = fillE([&](uint32_t x, uint32_t y, float* o) { scene(x + 0.5f - S * 1.5f, y + 0.5f, o); });
+                Tex srcE = fillE([&](uint32_t x, uint32_t y, float* o) { scene(x + 0.5f - S * 2.0f, y + 0.5f, o); });
+                DeleteFileW((tdd + L"\\f00_truth.dds").c_str());
+                fg->RequestTruthCaptureForTesting(tdd, 2);
+                crop(f0e);
+                crop(srcB);
+                const auto c_img = crop(f1e);
+                run_e();
+                const auto held_d = crop(srcD);
+                CHECK(MaxAbsDiff(held_d, c_img) < 1e-3f, "burst capture: LS must get frame C again in place of D");
+                crop(srcE);
+                run_e();
+                const auto d_img = crop(srcD); // capture finished: Crop runs normally
+                fg->FlushDumpsForTesting(ctx);
+                const auto prev_truth = read_dds_f32(L"prev_truth.dds"), burst_truth = read_dds_f32(L"truth.dds");
+                CHECK(!prev_truth.empty() && MaxAbsDiff(prev_truth, after) < 1e-5f, "burst capture: f00_prev_truth.dds must hold B");
+                CHECK(!burst_truth.empty() && MaxAbsDiff(burst_truth, d_img) < 1e-5f, "burst capture: f00_truth.dds must hold D");
+                for (const wchar_t* nm : {L"prev_frame0.dds", L"prev_flowA.dds", L"prev_cb0.bin", L"prev_mid_lsfg4.dds", L"mid_lsfg4.dds"}) {
+                    CHECK(GetFileAttributesW((tdd + L"\\f00_" + nm).c_str()) != INVALID_FILE_ATTRIBUTES,
+                          "burst capture must dump the prior pair as f00_prev_ and the test pair as f00_");
+                }
                 WIN32_FIND_DATAW fd{};
                 if (HANDLE fh = FindFirstFileW((tdd + L"\\*").c_str(), &fd); fh != INVALID_HANDLE_VALUE) {
                     do { DeleteFileW((tdd + L"\\" + fd.cFileName).c_str()); } while (FindNextFileW(fh, &fd));
@@ -1292,6 +1332,177 @@ void TestLsfg4AgainstRealShader256(WarpEnv& env, HMODULE ori) {
         hooks.ForceVariantsForTesting(false, false);
         fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f);
         CHECK(e4_24 < e256_24 * 0.5f, "LSFG4 must halve Shader 256's screen-edge error on fast camera turns");
+    }
+
+    // TemporalPrior (C_T, LSFG5.md Phase 2): a textured block moves 16 px per pair over a static
+    // background. The first pair's CNN flows track it; the second pair's miss it (zero), so LSFG 4
+    // ghosts it, while C_T, carried from the first pair's winning flow, warps it to its true place.
+    {
+        constexpr uint32_t TW = 192, TH = 108;
+        constexpr float kBx = 40.0f, kBy = 38.0f, kB = 32.0f, kV = 16.0f;
+        auto pixel = [&](float px, float py, float bx, float* o) {
+            if (px >= bx && px < bx + kB && py >= kBy && py < kBy + kB) {
+                const float c = 0.5f + 0.4f * std::sin((px - bx) * 0.9f) * std::cos((py - kBy) * 0.7f);
+                o[0] = 0.1f + 0.9f * c; o[1] = 0.2f + 0.5f * c; o[2] = 0.1f; o[3] = 1.0f;
+            } else {
+                const float g = 0.15f * std::sin(px * 0.61f + py * 0.23f) * std::sin(px * 0.19f - py * 0.53f);
+                o[0] = 0.40f + g; o[1] = 0.42f + g * 0.9f; o[2] = 0.38f + g * 0.7f; o[3] = 1.0f;
+            }
+        };
+        auto fill = [&](auto fn) {
+            std::vector<float> v(TW * TH * 4, 0.0f);
+            for (uint32_t y = 0; y < TH; ++y)
+                for (uint32_t x = 0; x < TW; ++x) fn(x + 0.5f, y + 0.5f, &v[(y * TW + x) * 4]);
+            return MakeRgba16f(dev, TW, TH, v);
+        };
+        auto frame = [&](float bx) { return fill([&](float px, float py, float* o) { pixel(px, py, bx, o); }); };
+        Tex p0 = frame(kBx), p1 = frame(kBx + kV), p2 = frame(kBx + 2.0f * kV);
+        // Flows on the mid-pair grid: the block (at its mid position) moves kV px per pair.
+        Tex fl_track = fill([&](float px, float py, float* o) {
+            const float bx = kBx + 0.5f * kV;
+            if (px >= bx && px < bx + kB && py >= kBy && py < kBy + kB) { o[0] = -0.5f * kV; o[2] = 0.5f * kV; }
+        });
+        Tex fl_miss = fill([](float, float, float*) {});
+        Tex lg = fill([](float, float, float* o) { o[0] = o[1] = 0.6f; });
+        Tex tout = MakeOutF32(dev, TW, TH), ls_frame = MakeOutF32(dev, TW, TH);
+        std::vector<uint8_t> b254;
+        ComPtr<ID3D11ComputeShader> cs254;
+        CHECK(LoadRcDataResource(ori, 254, b254) &&
+              SUCCEEDED(dev->CreateComputeShader(b254.data(), b254.size(), nullptr, cs254.GetAddressOf())), "create 254");
+        auto crop = [&](const Tex& src) { // a new source frame: the mod starts a new pair
+            const uint32_t zero_cb[12] = {};
+            auto cb = MakeCb(dev, zero_cb, sizeof(zero_cb));
+            ClearCsState(ctx);
+            ID3D11Buffer* cbs[] = {cb.Get()};
+            ID3D11ShaderResourceView* srvs[] = {src.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[] = {ls_frame.uav.Get()};
+            ctx->CSSetConstantBuffers(0, 1, cbs);
+            ctx->CSSetShaderResources(0, 1, srvs);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->CSSetShader(cs254.Get(), nullptr, 0);
+            ctx->Dispatch((TW + 7) / 8, (TH + 7) / 8, 1);
+            ClearCsState(ctx);
+        };
+        auto synth = [&](const Tex& a, const Tex& b, const Tex& fl) {
+            lsmod::LSFG3_CB cb{};
+            cb.ResolutionInvScale = 1.0f;
+            cb.Timestamp = 0.5f;
+            auto b0 = MakeCb(dev, &cb, sizeof(cb));
+            ClearCsState(ctx);
+            ID3D11Buffer* cbs[] = {b0.Get()};
+            ID3D11ShaderResourceView* srvs[] = {a.srv.Get(), b.srv.Get(), fl.srv.Get(), fl.srv.Get(), lg.srv.Get()};
+            ID3D11SamplerState* samps[] = {samp.Get(), samp.Get()};
+            ID3D11UnorderedAccessView* uavs[] = {tout.uav.Get()};
+            ctx->CSSetConstantBuffers(0, 1, cbs);
+            ctx->CSSetShaderResources(0, 5, srvs);
+            ctx->CSSetSamplers(0, 2, samps);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->CSSetShader(cs256.Get(), nullptr, 0);
+            ctx->Dispatch((TW + 15) / 16, (TH + 15) / 16, 1);
+            ClearCsState(ctx);
+            return ReadbackF32(dev, ctx, tout.tex.Get());
+        };
+        auto block_err = [&](const std::vector<float>& img, float x0, float x1) { // block rows, columns [x0, x1)
+            double se = 0;
+            size_t n = 0;
+            for (uint32_t y = static_cast<uint32_t>(kBy); y < static_cast<uint32_t>(kBy + kB); ++y)
+                for (uint32_t x = static_cast<uint32_t>(x0); x < static_cast<uint32_t>(x1); ++x) {
+                    float t[4];
+                    pixel(x + 0.5f, y + 0.5f, kBx + 1.5f * kV, t);
+                    for (int c = 0; c < 3; ++c) {
+                        const double d = img[(y * TW + x) * 4 + c] - t[c];
+                        se += d * d;
+                        ++n;
+                    }
+                }
+            return static_cast<float>(std::sqrt(se / std::max<size_t>(n, 1)));
+        };
+        hooks.ForceVariantsForTesting(false, true);
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f, 0.0f);
+        auto two_pairs = [&](int mode) {
+            fg->SetTemporalPriorForTesting(mode);
+            crop(p1);
+            synth(p0, p1, fl_track); // pair 1: the CNN tracks the block
+            crop(p2);
+            return synth(p1, p2, fl_miss); // pair 2: the CNN misses it
+        };
+        const float xm = kBx + 1.5f * kV; // the block's true mid-pair position
+        const auto img_off = two_pairs(false);
+        const uint64_t n0 = fg->TemporalSynthesisCount();
+        const auto img_on = two_pairs(true);
+        const float e_off = block_err(img_off, xm, xm + kB), e_on = block_err(img_on, xm, xm + kB);
+        std::printf("       temporal candidate C_T, block RMSE LSFG4 -> C_T: at its true place %.4f -> %.4f | "
+                    "uncovered behind %.4f -> %.4f | covered ahead (one-sided) %.4f -> %.4f\n", e_off, e_on,
+                    block_err(img_off, xm - 0.5f * kV, xm), block_err(img_on, xm - 0.5f * kV, xm),
+                    block_err(img_off, xm + kB, xm + kB + 0.5f * kV), block_err(img_on, xm + kB, xm + kB + 0.5f * kV));
+        CHECK(e_on < 0.5f * e_off, "C_T must at least halve the error on a block the CNN flows miss");
+        // TemporalPrior=2: the learned endpoint selector on top of C_T keeps that fix and stays finite.
+        const auto img_sel = two_pairs(2);
+        const float e_sel = block_err(img_sel, xm, xm + kB);
+        std::printf("       learned selector (TemporalPrior=2): block RMSE %.4f, max |selector - C_T| %.4f\n", e_sel,
+                    MaxAbsDiff(img_sel, img_on));
+        CHECK(AllFinite(img_sel), "learned selector output must be finite");
+        CHECK(e_sel < 0.5f * e_off, "the learned selector must keep C_T's fix of a block the CNN flows miss");
+        // C_T joins once a previous real pair exists: pair 2 of the C_T run, then both pairs of the selector run.
+        CHECK(fg->TemporalSynthesisCount() == n0 + 3, "C_T and the selector must join only once a previous real pair exists");
+        // The LSFG 5 list entry runs the selector even with [LSFG4] TemporalPrior=0.
+        hooks.ForceVariantsForTesting(false, false, true);
+        CHECK(MaxAbsDiff(two_pairs(0), img_sel) < 1e-6f, "LSFG 5 must run C_T + the learned selector whatever TemporalPrior says");
+        hooks.ForceVariantsForTesting(false, true);
+        fg->SetTemporalPriorForTesting(2);
+
+        // Ground-truth capture with C_T on: mid_lsfg5 (= this t = 0.5 output) plus LSFG 4 and the GPU's
+        // C_T inputs for the emulator's port check. The held-back frame's duplicate pair keeps the history.
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring td = std::wstring(tmp) + L"lsmod_ct_" + std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(td.c_str(), nullptr);
+        CreateDirectoryW((td + L"\\dumps").c_str(), nullptr);
+        const std::wstring tdd = td + L"\\dumps\\t";
+        crop(p1);
+        synth(p0, p1, fl_track); // the last real pair tracks the block: the captured pair's C_T matters
+        fg->RequestTruthCaptureForTesting(tdd);
+        crop(p0);
+        crop(p1); // held back: LS gets p0 again
+        crop(p2);
+        const auto out5 = synth(p1, p2, fl_miss);
+        fg->FlushDumpsForTesting(ctx);
+        std::vector<float> mid5(TW * TH * 4);
+        if (FILE* f = _wfopen((tdd + L"\\f00_mid_lsfg5.dds").c_str(), L"rb")) {
+            std::fseek(f, 148, SEEK_SET);
+            if (std::fread(mid5.data(), sizeof(float), mid5.size(), f) != mid5.size()) mid5.clear();
+            std::fclose(f);
+        } else {
+            mid5.clear();
+        }
+        CHECK(!mid5.empty() && MaxAbsDiff(mid5, out5) < 1e-5f, "mid_lsfg5 must equal the C_T synthesis' own t=0.5 output");
+        std::vector<float> mid4(TW * TH * 4);
+        if (FILE* f = _wfopen((tdd + L"\\f00_mid_lsfg4.dds").c_str(), L"rb")) {
+            std::fseek(f, 148, SEEK_SET);
+            if (std::fread(mid4.data(), sizeof(float), mid4.size(), f) != mid4.size()) mid4.clear();
+            std::fclose(f);
+        } else {
+            mid4.clear();
+        }
+        CHECK(!mid4.empty() && block_err(mid5, xm, xm + kB) < 0.5f * block_err(mid4, xm, xm + kB),
+              "mid_lsfg5 must carry C_T (the block the flows miss at its true place), not the 2-candidate blend");
+        for (const wchar_t* nm : {L"mid_lsfg4.dds", L"prior.dds", L"history.dds", L"truth.dds"}) {
+            CHECK(GetFileAttributesW((tdd + L"\\f00_" + nm).c_str()) != INVALID_FILE_ATTRIBUTES,
+                  "a C_T capture must also dump LSFG 4's t=0.5 frame and the GPU's C_T inputs");
+        }
+        WIN32_FIND_DATAW fd{};
+        if (HANDLE fh = FindFirstFileW((tdd + L"\\*").c_str(), &fd); fh != INVALID_HANDLE_VALUE) {
+            do { DeleteFileW((tdd + L"\\" + fd.cFileName).c_str()); } while (FindNextFileW(fh, &fd));
+            FindClose(fh);
+        }
+        RemoveDirectoryW(tdd.c_str());
+        RemoveDirectoryW((td + L"\\dumps").c_str());
+        RemoveDirectoryW(td.c_str());
+        fg->SetTemporalPriorForTesting(false);
+        CHECK(MaxAbsDiff(two_pairs(false), [&] { crop(p2); return synth(p1, p2, fl_miss); }()) < 1e-6f,
+              "TemporalPrior=0 must leave LSFG 4 unchanged");
+        hooks.ForceVariantsForTesting(false, false);
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f);
     }
 
     // Scene-cut detector: identical / panned frames -> no cut; unrelated frames -> cut.

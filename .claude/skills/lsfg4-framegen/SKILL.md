@@ -7,6 +7,7 @@ description: Use when a task changes or debugs only the LSFG 4 frame-generation 
 
 ## Termos
 - **LSFG 3.1**: o frame generation original do Lossless Scaling. **LSFG 4**: o substituto que este mod dá para a etapa de síntese dele.
+- **LSFG 5**: entrada própria na lista (bit 4, `[LSFG5] Mode`, API 3); é o mesmo pipeline do LSFG 4 com `TemporalPrior=2` forçado (`LSFG4Pipeline::SetLsfg5`): candidato temporal C_T + seletor aprendido. `ModHooks::Lsfg4Active()` fica true nos dois; `Lsfg5Active()` só no 5.
 - **Recurso N**: o ID RT_RCDATA de um compute shader (DXBC) dentro do `Lossless_ori.dll` original. O mod reconhece o shader pelo SHA-256 e, no `Dispatch`, roda o HLSL próprio no lugar.
 - **Flows candidatos**: os dois vetores de movimento por pixel que o LSFG 3.1 calcula. O mod **lê** os flows, não os gera.
 
@@ -42,6 +43,8 @@ Regressão de custo de origem desconhecida: rode o bench (veja em Validação) e
    - **SynthesisFast**: `LogitSmoothing ≤ 0`, `OcclusionFallback ≤ 0` e (SmoothFlow rodou ou `FlowSmoothing ≤ 0`).
    - **SynthesisFastHalf**: as condições do Fast, mais `ConsistencyWeight > 0` e luma em meia resolução em cache para os dois frames (copiada do u1 do 255).
    - Senão: **Synthesis** completo.
+4. **C_T** (`TemporalPrior=1`, ou `2`/LSFG 5): se a síntese escolhida não é a completa e já existe um par real anterior, `CS_LSFG5_SplatPrior` + `CS_LSFG5_ResolvePrior` (t8 history, t9 C_T, flow res) e a síntese vira `CS_LSFG5_SynthesisTemporal` (1) ou `CS_LSFG5_SynthesisSelect` (2).
+   - Pesos do seletor: `kSelectW` (11 features, passe único). Treino: `tools/colab/sel_extract.py` (dumps com `FlowCaptureBurst=2`) → `tools/colab/train_selector.py` (L-BFGS, deixa um jogo fora); espelho NumPy em `tools/emulate_lsfg5_offline.py` (`SELECT_W`). Mude os três juntos.
 
 ## Bindings da síntese
 | Slot | Conteúdo | Origem |
@@ -93,3 +96,4 @@ Relatório de qualidade: copie o layout da tabela de `### V4.4` e preencha com a
 - Ponteiros `ID3D11Resource*` guardados como identidade (`last_cut_frame0_`, `last_cut_frame1_`, `LumaHalfSlot::source`) nunca são derreferenciados.
 - Intel iGPU: o 255 não é substituído. `IntelPerformanceFlow=1` faz o LSFG 3.1 usar a rede de fluxo óptico mais barata, "Performance" (280..302); a síntese continua lendo os flows por t2/t3.
 - `LogitSmoothing` mediu cerca de 1% de ganho (V4.4) e fica em 0 por padrão.
+- Gate do LSFG 5 (149 pares burst, 4 jogos, 2026-12-09): chroma/ordinal/divergência como features do seletor e a feature |Y − Y base| não ganharam nada no CV; ficaram fora. Custo no Iris Xe (339×188): seletor 0,58 ms vs LSFG 4 in-game 0,29 ms.

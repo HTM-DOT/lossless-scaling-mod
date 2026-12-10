@@ -211,17 +211,26 @@ namespace UI
             Check(ovScaling.Items.Count == st.Items.Count + 1, "scaling overlay has one extra entry");
             Check(Text(ovScaling, 0) == "Off" && Text(ovScaling, 1) == "LS2" && Text(ovScaling, 2) == "LS1" && Text(ovScaling, 3) == "FSR",
                   "scaling order: Off, LS2, LS1, FSR ... (LS2 first, LS1 kept)");
-            Check(Text(ovFg, 0) == "Off" && Text(ovFg, 1) == "LSFG 4" && Text(ovFg, 2) == "LSFG 3.1",
-                  "frame-gen order: Off, LSFG 4, LSFG 3.1 ... (LSFG 4 first, LSFG 3.1 kept)");
-            Check(ovScaling.SelectedIndex == 2 && ovFg.SelectedIndex == 2, "fresh profile shows LS1 / LSFG 3.1 (no variant)");
+            Check(ovFg.Items.Count == fg.Items.Count + 2, "frame-gen overlay has two extra entries (API 3)");
+            Check(Text(ovFg, 0) == "Off" && Text(ovFg, 1) == "LSFG 5" && Text(ovFg, 2) == "LSFG 4" && Text(ovFg, 3) == "LSFG 3.1",
+                  "frame-gen order: Off, LSFG 5, LSFG 4, LSFG 3.1 ... (LSFG 3.1 kept)");
+            Check(ovScaling.SelectedIndex == 2 && ovFg.SelectedIndex == 3, "fresh profile shows LS1 / LSFG 3.1 (no variant)");
 
             ovScaling.SelectedIndex = 1; Pump();
             Check(st.SelectedIndex == 1 && mw.Profiles[0].ScalingType == 1, "choosing LS2 keeps the profile enum at LS1 (=1)");
             Check((mw.LastAppliedVariants & 1) == 1, "ApplySettings -> native LS2 active");
 
-            ovFg.SelectedIndex = 1; Pump();
+            ovFg.SelectedIndex = 2; Pump();
             Check(fg.SelectedIndex == 1 && mw.Profiles[0].FrameGeneration == 1, "choosing LSFG 4 keeps the enum at LSFG3 (=1)");
             Check(mw.LastAppliedVariants == 3, "ApplySettings -> native LS2 + LSFG4 active");
+
+            ovFg.SelectedIndex = 1; Pump();
+            Check(fg.SelectedIndex == 1 && mw.Profiles[0].FrameGeneration == 1, "choosing LSFG 5 keeps the enum at LSFG3 (=1)");
+            Check(mw.LastAppliedVariants == 5, "ApplySettings -> native LS2 + LSFG5 active (LSFG 4 bit cleared)");
+            ovFg.SelectedIndex = 3; Pump();
+            Check(fg.SelectedIndex == 1 && mw.LastAppliedVariants == 1, "LSFG 5 -> LSFG 3.1 clears every frame-gen variant");
+            ovFg.SelectedIndex = 2; Pump();
+            Check(mw.LastAppliedVariants == 3, "back to LSFG 4");
 
             int applies = mw.ApplyCount;
             ovScaling.SelectedIndex = 2; Pump(); // back to LS1: original index unchanged, flag only
@@ -234,9 +243,9 @@ namespace UI
             ovScaling.SelectedIndex = 1; Pump(); // LS2 again on Default
             // Switch to the second profile (no variants) and back.
             mw.ProfileList.SelectedIndex = 1; Pump(); Pump();
-            Check(ovScaling.SelectedIndex == 2 && ovFg.SelectedIndex == 2, "other profile shows LS1 / LSFG 3.1");
+            Check(ovScaling.SelectedIndex == 2 && ovFg.SelectedIndex == 3, "other profile shows LS1 / LSFG 3.1");
             mw.ProfileList.SelectedIndex = 0; Pump(); Pump();
-            Check(ovScaling.SelectedIndex == 1 && ovFg.SelectedIndex == 1, "Default profile shows LS2 / LSFG 4 again");
+            Check(ovScaling.SelectedIndex == 1 && ovFg.SelectedIndex == 2, "Default profile shows LS2 / LSFG 4 again");
 
             // Activation path: ActivatedProfile is the second profile -> resolver must use it.
             mw.ActivatedProfile = mw.Profiles[1];

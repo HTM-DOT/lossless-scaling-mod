@@ -156,12 +156,15 @@ namespace LS2LSFG4.UiHook
             int made = 0;
             if (scaling != null)
             {
-                var ov = OverlayCombo.TryCreate(scaling, "LS2", VariantStore.BitLs2);
+                var ov = OverlayCombo.TryCreate(scaling, new[] { ("LS2", VariantStore.BitLs2) });
                 if (ov != null) { Overlays.Add(new WeakReference<OverlayCombo>(ov)); ++made; }
             }
             if (framegen != null)
             {
-                var ov = OverlayCombo.TryCreate(framegen, "LSFG 4", VariantStore.BitLsfg4);
+                var items = NativeBridge.Version >= 3
+                    ? new[] { ("LSFG 5", VariantStore.BitLsfg5), ("LSFG 4", VariantStore.BitLsfg4) }
+                    : new[] { ("LSFG 4", VariantStore.BitLsfg4) };
+                var ov = OverlayCombo.TryCreate(framegen, items);
                 if (ov != null) { Overlays.Add(new WeakReference<OverlayCombo>(ov)); ++made; }
             }
             Log.Write("ProfilePage augmented (" + made + " lists).");
@@ -183,35 +186,35 @@ namespace LS2LSFG4.UiHook
 
     /// <summary>
     /// Visible replacement for one of ProfilePage's ComboBoxes. It lists
-    /// [item0 (Off), NEW, item1 (LS1 / LSFG 3.1), item2, ...] and drives the original, now hidden,
-    /// ComboBox whose SelectedIndex keeps meaning (int)enum for LosslessScaling.dll. Choosing NEW
-    /// selects item1 on the original (LS1 / LSFG3) and sets the variant bit for the profile.
+    /// [item0 (Off), NEW..., item1 (LS1 / LSFG 3.1), item2, ...] and drives the original, now hidden,
+    /// ComboBox whose SelectedIndex keeps meaning (int)enum for LosslessScaling.dll. Choosing a NEW entry
+    /// selects item1 on the original (LS1 / LSFG3) and sets only that entry's variant bit for the profile.
     /// </summary>
     internal sealed class OverlayCombo
     {
         private readonly ComboBox _orig;
         private readonly ComboBox _overlay;
-        private readonly string _label;
-        private readonly int _bit;
+        private readonly (string Label, int Bit)[] _items; // custom entries, shown in this order after item0
         private bool _syncing;
 
-        private OverlayCombo(ComboBox orig, ComboBox overlay, string label, int bit)
+        private OverlayCombo(ComboBox orig, ComboBox overlay, (string, int)[] items)
         {
             _orig = orig;
             _overlay = overlay;
-            _label = label;
-            _bit = bit;
+            _items = items;
         }
 
-        public static OverlayCombo TryCreate(ComboBox orig, string label, int bit)
+        private int N => _items.Length;
+
+        public static OverlayCombo TryCreate(ComboBox orig, (string, int)[] items)
         {
-            if (orig.Items.Count < 2) return null;
+            if (orig.Items.Count < 2 || items.Length == 0) return null;
             var overlay = new ComboBox();
-            var oc = new OverlayCombo(orig, overlay, label, bit);
+            var oc = new OverlayCombo(orig, overlay, items);
             oc.CopyLook();
             if (!oc.Insert())
             {
-                Log.Write("Could not place overlay for " + label + "; original list kept.");
+                Log.Write("Could not place overlay for " + items[0].Item1 + "; original list kept.");
                 return null;
             }
             oc.RebuildItems();
@@ -300,7 +303,7 @@ namespace LS2LSFG4.UiHook
                 int keep = _overlay.SelectedIndex;
                 _overlay.Items.Clear();
                 _overlay.Items.Add(new ComboBoxItem { Content = ItemText(_orig.Items[0]) });
-                _overlay.Items.Add(new ComboBoxItem { Content = _label });
+                foreach (var it in _items) _overlay.Items.Add(new ComboBoxItem { Content = it.Label });
                 for (int i = 1; i < _orig.Items.Count; ++i)
                 {
                     _overlay.Items.Add(new ComboBoxItem { Content = ItemText(_orig.Items[i]) });
@@ -313,11 +316,16 @@ namespace LS2LSFG4.UiHook
             }
         }
 
-        private static int MapToOverlay(int origIndex, bool variant)
+        private int MapToOverlay(int origIndex, int bits)
         {
             if (origIndex <= 0) return origIndex;            // -1 (none) or 0 (Off)
-            if (origIndex == 1) return variant ? 1 : 2;       // LS1/LSFG3 or the new variant
-            return origIndex + 1;
+            if (origIndex == 1)                               // LS1/LSFG3 or one of the new variants
+            {
+                for (int i = 0; i < N; ++i)
+                    if ((bits & _items[i].Bit) != 0) return 1 + i;
+                return 1 + N;
+            }
+            return origIndex + N;
         }
 
         public void Sync()
@@ -325,9 +333,8 @@ namespace LS2LSFG4.UiHook
             try
             {
                 object profile = Entry.CurrentUiProfile();
-                bool variant = (VariantStore.Get(AppReflection.ProfileKey(profile)) & _bit) != 0;
-                int target = MapToOverlay(_orig.SelectedIndex, variant);
-                if (_overlay.Items.Count != _orig.Items.Count + 1) RebuildItems();
+                int target = MapToOverlay(_orig.SelectedIndex, VariantStore.Get(AppReflection.ProfileKey(profile)));
+                if (_overlay.Items.Count != _orig.Items.Count + N) RebuildItems();
                 if (_overlay.SelectedIndex != target)
                 {
                     _syncing = true;
@@ -353,12 +360,13 @@ namespace LS2LSFG4.UiHook
             {
                 int k = _overlay.SelectedIndex;
                 if (k < 0) return;
-                bool variant = k == 1;
-                int origTarget = k <= 1 ? k : k - 1;
+                int chosen = (k >= 1 && k <= N) ? k - 1 : -1; // index into _items, -1 = an original entry
+                int origTarget = k < 1 ? k : (chosen >= 0 ? 1 : k - N);
                 object profile = Entry.CurrentUiProfile();
-                // Store the flag first: the page handler below calls ProfileChanged -> ApplySettings,
+                // Store the flags first: the page handler below calls ProfileChanged -> ApplySettings,
                 // and the native thunk asks ProfileResolver for this profile's bits.
-                VariantStore.Set(AppReflection.ProfileKey(profile), _bit, variant);
+                string key = AppReflection.ProfileKey(profile);
+                for (int i = 0; i < N; ++i) VariantStore.Set(key, _items[i].Bit, i == chosen);
                 _syncing = true;
                 try
                 {
@@ -368,14 +376,15 @@ namespace LS2LSFG4.UiHook
                     }
                     else
                     {
-                        Entry.NotifyProfileChanged();     // LS1 <-> LS2 / LSFG3 <-> LSFG4 only
+                        Entry.NotifyProfileChanged();     // LS1 <-> LS2 / LSFG3 <-> LSFG4 / LSFG5 only
                     }
                 }
                 finally
                 {
                     _syncing = false;
                 }
-                Log.Write(_label + " overlay -> index " + k + " (original " + origTarget + ", variant " + variant + ")");
+                Log.Write(_items[0].Label + " overlay -> index " + k + " (original " + origTarget + ", variant " +
+                          (chosen >= 0 ? _items[chosen].Label : "none") + ")");
             }
             catch (Exception ex)
             {

@@ -89,5 +89,5 @@ if (-not (Test-Path -LiteralPath $check.runtimeOptions.configProperties.STARTUP_
     Copy-Item -LiteralPath (Join-Path $backup 'LosslessScaling.runtimeconfig.json') -Destination $rcPath -Force
     throw 'runtimeconfig verification failed; original restored.'
 }
-Write-Host 'Installed the LS2 / LSFG 4 mod. Pick "LS2" / "LSFG 4" at the top of the lists in each profile.'
+Write-Host 'Installed the LS2 / LSFG 4 / LSFG 5 mod. Pick "LS2" / "LSFG 5" (or "LSFG 4") at the top of the lists in each profile.'
 Write-Host "To undo: powershell -ExecutionPolicy Bypass -File `"$PSScriptRoot\uninstall.ps1`""

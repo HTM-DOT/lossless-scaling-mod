@@ -475,12 +475,16 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     cfg.force_min16f_nvidia = GetPrivateProfileIntW(L"LS2", L"ForceMin16FloatNvidia", 1, ini) != 0;
 
     cfg.lsfg4_mode = ReadPipelineMode(ini, L"LSFG4");
+    cfg.lsfg5_mode = ReadPipelineMode(ini, L"LSFG5");
     cfg.lsfg4_consistency_weight = std::clamp(ReadIniFloat(ini, L"LSFG4", L"ConsistencyWeight", cfg.lsfg4_consistency_weight), 0.0f, 4.0f);
     cfg.lsfg4_scene_cut_threshold = std::clamp(ReadIniFloat(ini, L"LSFG4", L"SceneCutThreshold", cfg.lsfg4_scene_cut_threshold), 0.0f, 1.0f);
     cfg.lsfg4_occlusion_fallback = std::clamp(ReadIniFloat(ini, L"LSFG4", L"OcclusionFallback", cfg.lsfg4_occlusion_fallback), 0.0f, 1.0f);
     cfg.lsfg4_logit_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"LogitSmoothing", cfg.lsfg4_logit_smoothing), 0.0f, 1.0f);
     cfg.lsfg4_flow_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"FlowSmoothing", cfg.lsfg4_flow_smoothing), 0.0f, 1.0f);
     cfg.lsfg4_flow_capture_seconds = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCapture", 0, ini)), 0, 3600);
+    cfg.lsfg4_flow_capture_max = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCaptureMax", 40, ini)), 1, 100000);
+    cfg.lsfg4_flow_capture_burst = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCaptureBurst", 1, ini)), 1, 2);
+    cfg.lsfg4_temporal_prior = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"TemporalPrior", 0, ini)), 0, 2);
     cfg.lsfg4_intel_performance_flow = GetPrivateProfileIntW(L"LSFG4", L"IntelPerformanceFlow", 0, ini) != 0;
 
     cfg.telemetry_enabled = GetPrivateProfileIntW(L"Telemetry", L"Enable", 1, ini) != 0;
@@ -823,11 +827,14 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
 
     // Replace mode keeps the V1 behaviour: active regardless of the UI selection.
     ls2_active_.store(config_.ls2_mode == PipelineMode::Replace, std::memory_order_release);
-    lsfg4_active_.store(config_.lsfg4_mode == PipelineMode::Replace, std::memory_order_release);
+    ForceVariantsForTesting(config_.ls2_mode == PipelineMode::Replace,
+                            config_.lsfg4_mode == PipelineMode::Replace || config_.lsfg5_mode == PipelineMode::Replace,
+                            config_.lsfg5_mode == PipelineMode::Replace);
 
-    LogMessage(L"INFO", L"Initialized mod (LS2 mode=%d, LSFG4 mode=%d, CaptureOpt=%d, Waitable=%d, Shaders=%ls)",
+    LogMessage(L"INFO", L"Initialized mod (LS2 mode=%d, LSFG4 mode=%d, LSFG5 mode=%d, CaptureOpt=%d, Waitable=%d, Shaders=%ls)",
                static_cast<int>(config_.ls2_mode),
                static_cast<int>(config_.lsfg4_mode),
+               static_cast<int>(config_.lsfg5_mode),
                config_.enable_capture_opt ? 1 : 0,
                config_.enable_waitable_swapchain ? 1 : 0,
                config_.shader_directory.c_str());
@@ -878,17 +885,26 @@ void ModHooks::OnApplySettings(int scaling_type, int frame_generation_type) {
         ls2 = (scaling_type == kScalingTypeLS1) && bits >= 0 && (bits & kVariantBitLs2) != 0;
         break;
     }
-    switch (config_.lsfg4_mode) {
-    case PipelineMode::Replace: lsfg4 = true; break;
-    case PipelineMode::Off: lsfg4 = false; break;
-    case PipelineMode::Option:
-        lsfg4 = (frame_generation_type == kFrameGenLSFG3) && bits >= 0 && (bits & kVariantBitLsfg4) != 0;
-        break;
-    }
+    auto variant = [&](PipelineMode mode, int bit) {
+        switch (mode) {
+        case PipelineMode::Replace: return true;
+        case PipelineMode::Off: return false;
+        case PipelineMode::Option: break;
+        }
+        return frame_generation_type == kFrameGenLSFG3 && bits >= 0 && (bits & bit) != 0;
+    };
+    const bool lsfg5 = variant(config_.lsfg5_mode, kVariantBitLsfg5);
+    lsfg4 = lsfg5 || variant(config_.lsfg4_mode, kVariantBitLsfg4);
+    ForceVariantsForTesting(ls2, lsfg4, lsfg5);
+    LogMessage(L"INFO", L"ApplySettings(scalingType=%d, frameGen=%d, uiBits=%d) -> LS2=%d LSFG4=%d LSFG5=%d",
+               scaling_type, frame_generation_type, bits, ls2 ? 1 : 0, (lsfg4 && !lsfg5) ? 1 : 0, lsfg5 ? 1 : 0);
+}
+
+void ModHooks::ForceVariantsForTesting(bool ls2, bool lsfg4, bool lsfg5) {
     ls2_active_.store(ls2, std::memory_order_release);
-    lsfg4_active_.store(lsfg4, std::memory_order_release);
-    LogMessage(L"INFO", L"ApplySettings(scalingType=%d, frameGen=%d, uiBits=%d) -> LS2=%d LSFG4=%d",
-               scaling_type, frame_generation_type, bits, ls2 ? 1 : 0, lsfg4 ? 1 : 0);
+    lsfg5_active_.store(lsfg5, std::memory_order_release);
+    lsfg4_active_.store(lsfg4 || lsfg5, std::memory_order_release);
+    if (lsfg4_) lsfg4_->SetLsfg5(lsfg5);
 }
 
 void ModHooks::OnApplySettings(const ApplySettingsArgs& a) {
@@ -896,11 +912,11 @@ void ModHooks::OnApplySettings(const ApplySettingsArgs& a) {
     wchar_t line[512];
     _snwprintf_s(line, _TRUNCATE,
                  L"settings: scaling=%d subtype=%d sharp=%d scale=%.2f | framegen=%d size=%d mode=%d mult=%.2f target=%.1f "
-                 L"flowscale=%d | sync=%d maxlatency=%d capture=%d queue=%d gpu=%d clipcursor=%d | LS2=%d LSFG4=%d",
+                 L"flowscale=%d | sync=%d maxlatency=%d capture=%d queue=%d gpu=%d clipcursor=%d | LS2=%d LSFG4=%d LSFG5=%d",
                  a.scaling_type, a.scaling_subtype, a.sharpness, a.scale_factor, a.frame_generation_type,
                  a.frame_generation_size, a.frame_generation_mode, a.frame_generation_multiplier, a.frame_generation_target,
                  a.flow_scale, a.sync_mode, a.max_frame_latency, a.capture_api, a.queue_target, a.gpu_id,
-                 a.clip_cursor ? 1 : 0, Ls2Active() ? 1 : 0, Lsfg4Active() ? 1 : 0);
+                 a.clip_cursor ? 1 : 0, Ls2Active() ? 1 : 0, (Lsfg4Active() && !Lsfg5Active()) ? 1 : 0, Lsfg5Active() ? 1 : 0);
     LogMessage(L"INFO", L"%ls", line);
     char utf8[512]{};
     WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);

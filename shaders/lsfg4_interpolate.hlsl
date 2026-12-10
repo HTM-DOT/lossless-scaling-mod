@@ -552,6 +552,234 @@ void CS_LSFG4_SynthesisFastHalf(uint3 tid : SV_DispatchThreadID)
 }
 
 // -----------------------------------------------------------------------------
+// Temporal candidate C_T ([LSFG4] TemporalPrior=1, LSFG5.md §5.4.2 / §8 Phase 2).
+// Reference: tools/emulate_lsfg5_offline.py (carry_prior, temporal, Pair(flc=...), synth).
+// The winning flow of the previous source pair is carried, at constant velocity, to the current
+// sub-frame by a forward splat and joins the synthesis as a third candidate.
+// -----------------------------------------------------------------------------
+Texture2D<float4> HistoryTex  : register(t8); // flow res: prior pair's winning V (full-res px), its phase, valid
+Texture2D<float4> TemporalTex : register(t9); // flow res: carried prior V (full-res px), confidence
+RWTexture2D<uint>   SplatKey    : register(u0);
+RWTexture2D<float4> OutTemporal : register(u0);
+RWTexture2D<float4> OutWinner   : register(u1);
+RWTexture2D<uint>   SplatKeyIn  : register(u2);
+
+float2 FlowCellSize(uint2 fdim)
+{
+    uint2 dim0;
+    Frame0Tex.GetDimensions(dim0.x, dim0.y);
+    return float2(dim0) / float2(fdim);
+}
+
+// Each history cell lands at x + (1 - tau_hist + tau) V; a 2x2 footprint leaves no holes inside a
+// uniformly moving region, and the largest |V| wins a cell (the moving object over its background).
+[numthreads(16, 16, 1)]
+void CS_LSFG5_SplatPrior(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 fdim;
+    HistoryTex.GetDimensions(fdim.x, fdim.y);
+    if (any(tid.xy >= fdim)) return;
+    const float4 h = HistoryTex.Load(int3(tid.xy, 0));
+    if (h.w < 0.5f) return;
+    const float k = 1.0f - h.z + Timestamp;
+    const float2 t = float2(tid.xy) + 0.5f + k * h.xy / FlowCellSize(fdim) - 0.5f;
+    const int2 base = int2(floor(t));
+    // 12 bits of |V| (1/16 px, +1 so 0 means empty) over a 20-bit source index (flow grids < 1M cells).
+    const uint key = ((min(uint(length(h.xy) * 16.0f), 4094u) + 1u) << 20) | (tid.y * fdim.x + tid.x);
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 c = base + int2(i & 1, i >> 1);
+        if (all(c >= 0) && all(c < int2(fdim))) InterlockedMax(SplatKey[c], key);
+    }
+}
+
+// C_T per cell (splat winner, or the 2-step pull where nothing landed) plus, into OutWinner, the
+// current pair's winning V: it becomes the history when the next source pair starts.
+[numthreads(16, 16, 1)]
+void CS_LSFG5_ResolvePrior(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 fdim;
+    HistoryTex.GetDimensions(fdim.x, fdim.y);
+    if (any(tid.xy >= fdim)) return;
+    const float2 cell = FlowCellSize(fdim);
+
+    // Flows, logits and history share the flow grid (t2 dims): Load = SampleLevel at the cell centre,
+    // without the sampler cost (0.20 -> 0.06 ms on Iris Xe).
+    const float4 fa = FlowATex.Load(int3(tid.xy, 0)) * ResolutionInvScale;
+    const float4 fb = FlowBTex.Load(int3(tid.xy, 0)) * ResolutionInvScale;
+    const float4 lg = LogitsTex.Load(int3(tid.xy, 0));
+    const float4 f = (max(lg.x, lg.y) >= max(lg.z, lg.w)) ? fa : fb;
+    const bool cut = SceneCutThreshold > 0.0f && SceneCutBuf[0] > 0.5f;
+    OutWinner[tid.xy] = float4(f.zw - f.xy, Timestamp, cut ? 0.0f : 1.0f);
+
+    const uint key = SplatKeyIn[tid.xy];
+    float4 prior;
+    [branch]
+    if (key != 0u)
+    {
+        const uint idx = key & 0xFFFFFu;
+        const uint sy = idx / fdim.x;
+        prior = float4(HistoryTex.Load(int3(idx - sy * fdim.x, sy, 0)).xy, 1.0f, 0.0f);
+    }
+    else
+    {
+        const float4 h0 = HistoryTex.Load(int3(tid.xy, 0));
+        const float k = 1.0f - h0.z + Timestamp;
+        const float2 g = float2(tid.xy) + 0.5f;
+        float2 q = g - k * h0.xy / cell;
+        q = g - k * HistoryTex.SampleLevel(Sampler1, q / float2(fdim), 0.0f).xy / cell;
+        const float4 hp = HistoryTex.SampleLevel(Sampler1, q / float2(fdim), 0.0f);
+        prior = float4(hp.xy, hp.w, 0.0f);
+    }
+    OutTemporal[tid.xy] = prior;
+}
+
+// CS_LSFG4_SynthesisFast (full-res luma path) with C_T as a third candidate: same consistency
+// penalty, logits max(A, B) per side. Without C_T (confidence < 0.5) it is LSFG 4's 2-candidate blend.
+// select = TemporalPrior=2 / LSFG 5: every endpoint's score (logit - penalty) also gets the learned linear term
+// kSelectW . features (tools/emulate_lsfg5_offline.py synth_select / SELECT_W), fitted by tools/colab/train_selector.py
+// on 149 burst pairs of 4 games (leave-one-game-out: -8..-51% bad pixels vs LSFG 4). One softmax: every feature is
+// known once the endpoints are sampled, so the selector adds no second pass and no live per-endpoint colours.
+static const float kSelectW[11] = {0.6896f, 0.9552f, -0.2244f, 0.2502f, -0.1821f, 0.1171f,
+                                   -1.1296f, 0.1247f, 2.2668f, 1.2463f, -0.6281f};
+
+void RunSynthesisTemporal(uint2 tid_xy, bool select) // writes OutputTex (fxc: no early-return value)
+{
+    uint2 dim0;
+    Frame0Tex.GetDimensions(dim0.x, dim0.y);
+    const float2 dim = float2(dim0);
+    const float ts = Timestamp;
+    const float its = 1.0f - ts;
+    const float2 pix = float2(tid_xy) + 0.5f;
+    const float2 uv = pix / dim;
+
+    [branch]
+    if (SceneCutThreshold > 0.0f && SceneCutBuf[0] > 0.5f) { OutputTex[tid_xy] = NearestFrame(uv, ts); return; }
+    const float4 fA = FlowATex.SampleLevel(Sampler1, uv, 0.0f) * ResolutionInvScale;
+    const float4 fB = FlowBTex.SampleLevel(Sampler1, uv, 0.0f) * ResolutionInvScale;
+    const float4 pc = TemporalTex.SampleLevel(Sampler1, uv, 0.0f);
+    const float4 fC = float4(-0.5f * pc.xy, 0.5f * pc.xy);
+    const float4 dA = fC - fA, dB = fC - fB;
+    const float cOk = pc.z > 0.5f ? 1.0f : 0.0f;
+    // C_T within 1 px^2 of A or B adds nothing new (most pixels, wherever the CNN tracked): plain LSFG 4.
+    // The selector was trained with C_T on every pixel, so it keeps the 3-candidate path there.
+    [branch]
+    if (!select && (cOk <= 0.0f || min(dot(dA, dA), dot(dB, dB)) <= 1.0f)) { OutputTex[tid_xy] = RunSynthesisFast(tid_xy, false); return; }
+    const float flowSq = max(max(dot(fA.xy, fA.xy), dot(fA.zw, fA.zw)), max(dot(fB.xy, fB.xy), dot(fB.zw, fB.zw)));
+
+    const float4 u0 = Frame0Tex.SampleLevel(Sampler, uv, 0.0f);
+    const float4 u1 = Frame1Tex.SampleLevel(Sampler, uv, 0.0f);
+    const float3 du = abs(u0.rgb - u1.rgb);
+    const float duMax = max(du.r, max(du.g, du.b));
+    [branch]
+    if (flowSq < 0.2025f && duMax < 0.015f) { OutputTex[tid_xy] = lerp(u0, u1, ts); return; }
+
+    const float4 F[3] = {fA, fB, fC};
+    const float2 h = 0.5f / dim;
+    const float env = 4.0f * ts * its; // the selector's F1 preference was learned at t = 0.5 only
+    // select: endpoint colours are fetched again in the final blend, so no float4 per endpoint stays live
+    // (register pressure halved the Intel SIMD width); pre = the selector terms known per endpoint here.
+    float4 c[6];
+    float v[6], lg[6], pre[6], err[3];
+    [unroll]
+    for (int i = 0; i < 3; ++i)
+    {
+        const float2 a = (pix + F[i].xy * (2.0f * ts)) / dim;
+        const float2 b = (pix + F[i].zw * (2.0f * its)) / dim;
+        v[2 * i] = InFrame(a) * ((i == 2) ? cOk : 1.0f);
+        v[2 * i + 1] = InFrame(b) * ((i == 2) ? cOk : 1.0f);
+        const float4 ca = Frame0Tex.SampleLevel(Sampler, a, 0.0f);
+        const float4 cb = Frame1Tex.SampleLevel(Sampler, b, 0.0f);
+        if (!select) { c[2 * i] = ca; c[2 * i + 1] = cb; }
+        const float4 la = LogitsTex.SampleLevel(Sampler, a, 0.0f);
+        const float4 lb = LogitsTex.SampleLevel(Sampler, b, 0.0f);
+        lg[2 * i] = (i == 0) ? la.x : ((i == 1) ? la.z : max(la.x, la.z));
+        lg[2 * i + 1] = (i == 0) ? lb.y : ((i == 1) ? lb.w : max(lb.y, lb.w));
+        // PatchLuma inlined: the diagonal gradient is a selector feature.
+        const float ya0 = PerceptualLuma(Frame0Tex.SampleLevel(Sampler, a + h, 0.0f).rgb);
+        const float yb0 = PerceptualLuma(Frame0Tex.SampleLevel(Sampler, a - h, 0.0f).rgb);
+        const float ya1 = PerceptualLuma(Frame1Tex.SampleLevel(Sampler, b + h, 0.0f).rgb);
+        const float yb1 = PerceptualLuma(Frame1Tex.SampleLevel(Sampler, b - h, 0.0f).rgb);
+        err[i] = abs((PerceptualLuma(ca.rgb) + 0.5f * (ya0 + yb0)) - (PerceptualLuma(cb.rgb) + 0.5f * (ya1 + yb1))) * 0.5f;
+        pre[2 * i] = pre[2 * i + 1] = 0.0f;
+        if (select)
+        {
+            const float l0 = lg[2 * i] * 0.25f, l1 = lg[2 * i + 1] * 0.25f;
+            const float both = kSelectW[4] * abs(l0 - l1) + kSelectW[6] * length(F[i].zw - F[i].xy) * (1.0f / 16.0f) +
+                                 ((i == 2) ? kSelectW[9] : 0.0f);
+            pre[2 * i] = both + kSelectW[2] * l0 + kSelectW[3] * l1 + kSelectW[5] * v[2 * i + 1] +
+                         kSelectW[10] * abs(tanh(16.0f * (ya0 - yb0)));
+            pre[2 * i + 1] = both + kSelectW[2] * l1 + kSelectW[3] * l0 + kSelectW[5] * v[2 * i] +
+                             kSelectW[10] * abs(tanh(16.0f * (ya1 - yb1))) + kSelectW[8] * env;
+        }
+    }
+    const float best = min(err[0], err[1]); // drives LSFG 4's static fallback, as in the emulator
+    const float bestAll = (cOk > 0.0f) ? min(best, err[2]) : best;
+    const float norm = 1.0f / (0.03f + bestAll);
+    float agree[3] = {0.0f, 0.0f, 0.0f};
+    if (select) // per candidate: distance to the nearest other candidate (C only when valid)
+    {
+        const float dAB = length(fA - fB), dAC = length(fA - fC), dBC = length(fB - fC);
+        agree[0] = (cOk > 0.0f) ? min(dAB, dAC) : dAB;
+        agree[1] = (cOk > 0.0f) ? min(dAB, dBC) : dAB;
+        agree[2] = min(dAC, dBC);
+    }
+    float sc[6];
+    float m = -1e30f;
+    [unroll]
+    for (int j = 0; j < 3; ++j)
+    {
+        const float exc = (err[j] - bestAll) * norm * 2.0f;
+        const float bidir = 1.0f / (1.0f + abs(lg[2 * j] - lg[2 * j + 1]) * 0.75f);
+        float pen = (j == 2 && cOk <= 0.0f) ? 1e4f : min(exc * ConsistencyWeight * bidir * v[2 * j] * v[2 * j + 1], 6.0f);
+        if (select)
+            pen -= kSelectW[0] * err[j] * 10.0f + kSelectW[1] * min(exc, 20.0f) * 0.25f + kSelectW[7] * min(agree[j], 32.0f) * 0.125f;
+        sc[2 * j] = lg[2 * j] - pen + pre[2 * j];
+        sc[2 * j + 1] = lg[2 * j + 1] - pen + pre[2 * j + 1];
+        m = max(m, max(sc[2 * j], sc[2 * j + 1]));
+    }
+    float wt[6];
+    [unroll]
+    for (int e0 = 0; e0 < 6; ++e0) wt[e0] = exp2((sc[e0] - m) * kLog2E) * v[e0] * ((e0 & 1) ? ts : its);
+
+    float4 num = 0.0f;
+    float den = 0.0f;
+    [unroll]
+    for (int k2 = 0; k2 < 6; ++k2)
+    {
+        float4 ck;
+        if (select)
+        {
+            const int kk = k2 >> 1;
+            ck = (k2 & 1) ? Frame1Tex.SampleLevel(Sampler, (pix + F[kk].zw * (2.0f * its)) / dim, 0.0f)
+                          : Frame0Tex.SampleLevel(Sampler, (pix + F[kk].xy * (2.0f * ts)) / dim, 0.0f);
+        }
+        else
+        {
+            ck = c[k2];
+        }
+        num += ck * wt[k2];
+        den += wt[k2];
+    }
+    float4 outColor = (den > 0.0f) ? num / den : NearestFrame(uv, ts);
+    if (flowSq < 2.25f && best > 0.08f && duMax < 0.015f) outColor = lerp(u0, u1, ts);
+    OutputTex[tid_xy] = outColor;
+}
+
+[numthreads(16, 16, 1)]
+void CS_LSFG5_SynthesisTemporal(uint3 tid : SV_DispatchThreadID)
+{
+    RunSynthesisTemporal(tid.xy, false);
+}
+
+[numthreads(16, 16, 1)]
+void CS_LSFG5_SynthesisSelect(uint3 tid : SV_DispatchThreadID)
+{
+    RunSynthesisTemporal(tid.xy, true);
+}
+
+// -----------------------------------------------------------------------------
 // Exact replacement for LSFG 3.1 Shader 255 (LSFG3_LumaPyramidSPD) with [branch]
 // HDR transfer (skips 48 wasted log/exp transcendentals per thread in SDR mode).
 // -----------------------------------------------------------------------------

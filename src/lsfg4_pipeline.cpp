@@ -3,8 +3,11 @@
 #include "mod_hooks.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace lsmod {
 
@@ -42,8 +45,62 @@ UINT DumpBitsPerPixel(DXGI_FORMAT f) {
     }
 }
 
+// Dump files are written on a background thread: synchronous ~70 MB bursts stalled the game. A file is
+// dropped (false) while more than 1 GiB waits for the disk.
+std::atomic<size_t> g_dump_pending_bytes{0};
+
+bool WriteFileAsync(std::wstring path, std::vector<uint8_t> bytes) {
+    const size_t n = bytes.size();
+    if (g_dump_pending_bytes.fetch_add(n) + n > (size_t(1) << 30)) {
+        g_dump_pending_bytes -= n;
+        return false;
+    }
+    std::thread([path = std::move(path), bytes = std::move(bytes)] {
+        bool ok = false;
+        if (FILE* f = _wfopen(path.c_str(), L"wb")) {
+            ok = std::fwrite(bytes.data(), bytes.size(), 1, f) == 1;
+            ok = (std::fclose(f) == 0) && ok;
+        }
+        if (!ok) LogMessage(L"WARN", L"LSFG4 flow capture: %s not written", path.c_str());
+        g_dump_pending_bytes -= bytes.size();
+    }).detach();
+    return true;
+}
+
+// Map waits for the GPU, and ~20 waits per burst froze the source for over a second (the held truth frame then
+// came from much later). A dump only queues its staging copy; FlushDumpReadbacks maps it on a later frame without
+// waiting. Guarded by LSFG4Pipeline::mutex_ (every dump runs inside TryInterceptDispatch).
+struct PendingReadback {
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    Microsoft::WRL::ComPtr<ID3D11Resource> staging;
+    std::vector<uint8_t> header;
+    UINT row = 0, rows = 0;
+    std::wstring path;
+};
+std::vector<PendingReadback> g_readbacks;
+
+void FlushDumpReadbacks(ID3D11DeviceContext* ctx, bool wait) {
+    for (auto it = g_readbacks.begin(); it != g_readbacks.end();) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (it->ctx.Get() != ctx ||
+            FAILED(ctx->Map(it->staging.Get(), 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+            ++it;
+            continue;
+        }
+        std::vector<uint8_t> bytes(it->header);
+        bytes.resize(it->header.size() + size_t(it->row) * it->rows);
+        for (UINT y = 0; y < it->rows; ++y) {
+            std::memcpy(bytes.data() + it->header.size() + size_t(y) * it->row,
+                        static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, it->row);
+        }
+        ctx->Unmap(it->staging.Get(), 0);
+        WriteFileAsync(std::move(it->path), std::move(bytes));
+        it = g_readbacks.erase(it);
+    }
+}
+
 // Copies mip `mip` of a Texture2D to the CPU and writes it as a DX10 DDS tagged with `format`
-// (the view's typed format; the resource may be typeless). Blocks on the GPU: debug capture only.
+// (the view's typed format; the resource may be typeless), once FlushDumpReadbacks finds the copy done.
 bool DumpTexture2D(ID3D11DeviceContext* ctx, ID3D11Resource* res, DXGI_FORMAT format, UINT mip, const std::wstring& path) {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     if (!res || FAILED(res->QueryInterface(IID_PPV_ARGS(tex.GetAddressOf())))) return false;
@@ -65,8 +122,6 @@ bool DumpTexture2D(ID3D11DeviceContext* ctx, ID3D11Resource* res, DXGI_FORMAT fo
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
     if (FAILED(dev->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()))) return false;
     ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex.Get(), D3D11CalcSubresource(mip, 0, d.MipLevels), nullptr);
-    D3D11_MAPPED_SUBRESOURCE m{};
-    if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
     const UINT row = sd.Width * bpp / 8;
     uint32_t hdr[1 + 31 + 5] = {};
     hdr[0] = 0x20534444;           // "DDS "
@@ -83,16 +138,9 @@ bool DumpTexture2D(ID3D11DeviceContext* ctx, ID3D11Resource* res, DXGI_FORMAT fo
     hdr[32] = static_cast<uint32_t>(format);
     hdr[33] = 3;                   // D3D10_RESOURCE_DIMENSION_TEXTURE2D
     hdr[35] = 1;                   // array size
-    bool ok = false;
-    if (FILE* f = _wfopen(path.c_str(), L"wb")) {
-        ok = std::fwrite(hdr, sizeof(hdr), 1, f) == 1;
-        for (UINT y = 0; ok && y < sd.Height; ++y) {
-            ok = std::fwrite(static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, row, 1, f) == 1;
-        }
-        ok = (std::fclose(f) == 0) && ok;
-    }
-    ctx->Unmap(staging.Get(), 0);
-    return ok;
+    const auto* h = reinterpret_cast<const uint8_t*>(hdr);
+    g_readbacks.push_back({ctx, staging, std::vector<uint8_t>(h, h + sizeof(hdr)), row, sd.Height, path});
+    return true;
 }
 
 bool DumpSrv(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, const std::wstring& path) {
@@ -118,15 +166,8 @@ bool DumpConstantBuffer(ID3D11DeviceContext* ctx, ID3D11Buffer* cb, const std::w
     Microsoft::WRL::ComPtr<ID3D11Buffer> staging;
     if (FAILED(dev->CreateBuffer(&sd, nullptr, staging.GetAddressOf()))) return false;
     ctx->CopyResource(staging.Get(), cb);
-    D3D11_MAPPED_SUBRESOURCE m{};
-    if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
-    bool ok = false;
-    if (FILE* f = _wfopen(path.c_str(), L"wb")) {
-        ok = std::fwrite(m.pData, d.ByteWidth, 1, f) == 1;
-        ok = (std::fclose(f) == 0) && ok;
-    }
-    ctx->Unmap(staging.Get(), 0);
-    return ok;
+    g_readbacks.push_back({ctx, staging, {}, d.ByteWidth, 1, path});
+    return true;
 }
 
 // Resource behind an SRV plus its Texture2D size (0 x 0 when it is not a Texture2D).
@@ -180,6 +221,10 @@ bool LSFG4Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
         {"CS_LSFG4_SynthesisFast", &cs_synthesis_fast_},
         {"CS_LSFG4_SynthesisFastHalf", &cs_synthesis_fast_half_},
         {"CS_LSFG4_LumaPyramid", &cs_luma_pyramid_},
+        {"CS_LSFG5_SplatPrior", &cs_splat_prior_},
+        {"CS_LSFG5_ResolvePrior", &cs_resolve_prior_},
+        {"CS_LSFG5_SynthesisTemporal", &cs_synthesis_temporal_},
+        {"CS_LSFG5_SynthesisSelect", &cs_synthesis_select_},
     };
     for (const auto& pass : passes) {
         const HRESULT hr = ModHooks::CompileComputeShaderFromFile(
@@ -285,11 +330,105 @@ bool LSFG4Pipeline::EnsureSmoothFlowResourcesUnlocked(ID3D11Device* device, UINT
 void LSFG4Pipeline::OnResize() {
     std::lock_guard lock(mutex_);
     ResetSmoothFlowResourcesUnlocked();
+    ResetTemporalResourcesUnlocked();
     ResetLumaHalfCacheUnlocked();
+}
+
+void LSFG4Pipeline::ResetTemporalResourcesUnlocked() {
+    for (size_t i = 0; i < history_tex_.size(); ++i) {
+        history_uav_[i].Reset();
+        history_srv_[i].Reset();
+        history_tex_[i].Reset();
+    }
+    prior_uav_.Reset();
+    prior_srv_.Reset();
+    prior_tex_.Reset();
+    splat_key_uav_.Reset();
+    splat_key_tex_.Reset();
+    temporal_width_ = temporal_height_ = 0;
+    history_valid_ = winner_written_ = false;
+}
+
+bool LSFG4Pipeline::EnsureTemporalResourcesUnlocked(UINT width, UINT height) {
+    if (!device_ || width == 0 || height == 0 || width * height > (1u << 20)) return false; // 20-bit splat index
+    if (prior_tex_ && temporal_width_ == width && temporal_height_ == height) return true;
+    ResetTemporalResourcesUnlocked();
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    const std::vector<uint16_t> zeros(static_cast<size_t>(width) * height * 4, 0); // valid = 0
+    D3D11_SUBRESOURCE_DATA init{zeros.data(), width * 8, 0};
+    bool ok = true;
+    for (size_t i = 0; i < history_tex_.size() && ok; ++i) {
+        ok = SUCCEEDED(device_->CreateTexture2D(&td, &init, history_tex_[i].GetAddressOf())) &&
+             SUCCEEDED(device_->CreateShaderResourceView(history_tex_[i].Get(), nullptr, history_srv_[i].GetAddressOf())) &&
+             SUCCEEDED(device_->CreateUnorderedAccessView(history_tex_[i].Get(), nullptr, history_uav_[i].GetAddressOf()));
+    }
+    ok = ok && SUCCEEDED(device_->CreateTexture2D(&td, &init, prior_tex_.GetAddressOf())) &&
+         SUCCEEDED(device_->CreateShaderResourceView(prior_tex_.Get(), nullptr, prior_srv_.GetAddressOf())) &&
+         SUCCEEDED(device_->CreateUnorderedAccessView(prior_tex_.Get(), nullptr, prior_uav_.GetAddressOf()));
+    td.Format = DXGI_FORMAT_R32_UINT;
+    td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    ok = ok && SUCCEEDED(device_->CreateTexture2D(&td, nullptr, splat_key_tex_.GetAddressOf())) &&
+         SUCCEEDED(device_->CreateUnorderedAccessView(splat_key_tex_.Get(), nullptr, splat_key_uav_.GetAddressOf()));
+    if (!ok) {
+        ResetTemporalResourcesUnlocked();
+        return false;
+    }
+    temporal_width_ = width;
+    temporal_height_ = height;
+    return true;
+}
+
+// Splat + resolve at flow res: C_T for this sub-frame into prior_tex_ and this pair's winner into
+// history_[cur ^ 1]. Returns true when C_T is usable (a previous real pair exists).
+bool LSFG4Pipeline::RunTemporalPriorUnlocked(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* flow_a, bool write_winner) {
+    UINT fw = 0, fh = 0;
+    TextureOf(flow_a, &fw, &fh);
+    if (!EnsureTemporalResourcesUnlocked(fw, fh)) return false;
+    write_winner = write_winner && !dup_pair_;
+    if (pair_dirty_ && write_winner) { // first synthesis of a new source pair: the last real pair's winner becomes the history
+        history_cur_ ^= 1;
+        history_valid_ = winner_written_;
+        winner_written_ = false;
+        pair_dirty_ = false;
+    }
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> orig_u[3];
+    for (UINT i = 0; i < 3; ++i) ctx->CSGetUnorderedAccessViews(i, 1, orig_u[i].GetAddressOf());
+    ID3D11ShaderResourceView* t8[] = {history_srv_[history_cur_].Get()};
+    ctx->CSSetShaderResources(8, 1, t8);
+    const UINT gx = (fw + 15) >> 4, gy = (fh + 15) >> 4;
+    const UINT zero[4] = {};
+    ctx->ClearUnorderedAccessViewUint(splat_key_uav_.Get(), zero);
+    ID3D11UnorderedAccessView* key[] = {splat_key_uav_.Get()};
+    ctx->CSSetUnorderedAccessViews(0, 1, key, nullptr);
+    ctx->CSSetShader(cs_splat_prior_.Get(), nullptr, 0);
+    CallOrigDispatch(ctx, gx, gy, 1);
+    // A duplicate pair (f0, f0) of a ground-truth capture writes no winner: the history skips over it.
+    ID3D11UnorderedAccessView* uavs[] = {prior_uav_.Get(), write_winner ? history_uav_[history_cur_ ^ 1].Get() : nullptr,
+                                         splat_key_uav_.Get()};
+    ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+    ctx->CSSetShader(cs_resolve_prior_.Get(), nullptr, 0);
+    CallOrigDispatch(ctx, gx, gy, 1);
+    if (write_winner) winner_written_ = true;
+    ID3D11UnorderedAccessView* rest[] = {orig_u[0].Get(), orig_u[1].Get(), orig_u[2].Get()};
+    ctx->CSSetUnorderedAccessViews(0, 3, rest, nullptr);
+    return history_valid_;
 }
 
 void LSFG4Pipeline::ShutdownUnlocked() {
     ResetSmoothFlowResourcesUnlocked();
+    ResetTemporalResourcesUnlocked();
+    cs_splat_prior_.Reset();
+    cs_resolve_prior_.Reset();
+    cs_synthesis_temporal_.Reset();
+    cs_synthesis_select_.Reset();
     ResetLumaHalfCacheUnlocked();
     scene_cut_uav_.Reset();
     scene_cut_srv_.Reset();
@@ -530,6 +669,8 @@ bool LSFG4Pipeline::TryInterceptDispatch(
         // A new source frame is being prepared: the scene-cut flag must be recomputed.
         std::lock_guard lock(mutex_);
         scene_cut_dirty_ = true;
+        pair_dirty_ = true;
+        dup_pair_ = false; // InterceptCropUnlocked sets it when it repeats f0
         if (truth_ == Truth::Idle || truth_ == Truth::Dump) return false;
         return InterceptCropUnlocked(ctx, tg_x, tg_y, tg_z);
     }
@@ -633,21 +774,56 @@ bool LSFG4Pipeline::TryInterceptDispatch(
             }
         }
     }
+    // TemporalPrior: C_T joins as a third candidate (full-res luma path, like the emulator it was scored on).
+    bool temporal = false, temporal_tried = false;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> orig_t8, orig_t9;
+    const int temporal_mode = lsfg5_.load(std::memory_order_acquire) ? 2 : config_.lsfg4_temporal_prior;
+    if (temporal_mode && synth != cs_synthesis_.Get() && config_.lsfg4_consistency_weight > 0.0f &&
+        cs_synthesis_temporal_ && orig_t[2]) {
+        temporal_tried = true;
+        ctx->CSGetShaderResources(8, 1, orig_t8.GetAddressOf());
+        ctx->CSGetShaderResources(9, 1, orig_t9.GetAddressOf());
+        ID3D11ShaderResourceView* flow_a = nullptr;
+        ctx->CSGetShaderResources(2, 1, &flow_a); // smoothed or raw, whichever the synthesis reads
+        temporal = RunTemporalPriorUnlocked(ctx, flow_a);
+        if (flow_a) flow_a->Release();
+        if (temporal) {
+            ID3D11ShaderResourceView* t9[] = {prior_srv_.Get()};
+            ctx->CSSetShaderResources(9, 1, t9);
+            synth = (temporal_mode == 2 ? cs_synthesis_select_ : cs_synthesis_temporal_).Get();
+            ++temporal_synth_count_;
+        }
+    }
     ctx->CSSetShader(synth, nullptr, 0);
     CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
     ++synth_dispatch_count_;
+    FlushDumpReadbacks(ctx, false); // earlier frames' dumps
     PollDumpHotkeyUnlocked();
     const bool truth = truth_ == Truth::Dump && dump_left_ == 0;
+    const bool prev_pair = truth && truth_next_;
     if (truth) {
         truth_ = Truth::Idle; // first synthesis of the (f0, f2) pair
+        dump_tag_ = prev_pair ? L"prev_" : L"";
         StartDumpUnlocked(1);
     }
     if (dump_left_ > 0) {
         if (truth) DumpTruthMidUnlocked(ctx, orig_cs.Get(), orig_t[2].Get(), orig_t[3].Get(), tg_x, tg_y, tg_z);
         DumpSynthesisUnlocked(ctx, orig_t[2].Get(), orig_t[3].Get(), smooth);
+        if (prev_pair) {
+            truth_prev_ = std::move(truth_next_); // f2: hold back f3 next
+            truth_ = Truth::Hold;
+        }
+    }
+    if (truth) {
+        truth_next_.Reset(); // already moved, or dropped when the dump could not start
+        dump_tag_ = L"";
     }
 
     // Restore Lossless.dll's state exactly.
+    if (temporal_tried) {
+        ID3D11ShaderResourceView* rest_t89[] = {orig_t8.Get(), orig_t9.Get()};
+        ctx->CSSetShaderResources(8, 2, rest_t89);
+    }
     if (half) {
         ++fast_half_count_;
         ID3D11ShaderResourceView* rest_t67[] = {orig_t6.Get(), orig_t7.Get()};
@@ -710,6 +886,11 @@ bool LSFG4Pipeline::RunSceneCutForTesting(ID3D11DeviceContext* ctx, float* out_c
     return true;
 }
 
+void LSFG4Pipeline::SetTemporalPriorForTesting(int mode) {
+    std::lock_guard lock(mutex_);
+    config_.lsfg4_temporal_prior = mode;
+}
+
 void LSFG4Pipeline::RequestDumpForTesting(const std::wstring& dir, int frames) {
     std::lock_guard lock(mutex_);
     dump_dir_ = dir;
@@ -717,11 +898,20 @@ void LSFG4Pipeline::RequestDumpForTesting(const std::wstring& dir, int frames) {
     dump_index_ = 0;
 }
 
-void LSFG4Pipeline::RequestTruthCaptureForTesting(const std::wstring& dir) {
+void LSFG4Pipeline::FlushDumpsForTesting(ID3D11DeviceContext* ctx) {
+    {
+        std::lock_guard lock(mutex_);
+        FlushDumpReadbacks(ctx, true);
+    }
+    while (g_dump_pending_bytes.load() != 0) Sleep(1);
+}
+
+void LSFG4Pipeline::RequestTruthCaptureForTesting(const std::wstring& dir, int pairs) {
     std::lock_guard lock(mutex_);
     dump_dir_ = dir;
     dump_index_ = 0;
     truth_ = Truth::Arm;
+    truth_pairs_left_ = pairs;
 }
 
 bool LSFG4Pipeline::InterceptCropUnlocked(ID3D11DeviceContext* ctx, UINT tg_x, UINT tg_y, UINT tg_z) {
@@ -749,6 +939,7 @@ bool LSFG4Pipeline::InterceptCropUnlocked(ID3D11DeviceContext* ctx, UINT tg_x, U
         return SUCCEEDED(dev->CreateTexture2D(&c, nullptr, dst.GetAddressOf()));
     };
     if (truth_ == Truth::Arm) { // f0: keep a copy
+        truth_next_.Reset();
         truth_ = copy_of(truth_prev_) ? Truth::Hold : Truth::Idle;
         if (truth_ == Truth::Hold) ctx->CopyResource(truth_prev_.Get(), tex.Get());
     } else if (truth_ == Truth::Hold) { // f1: keep it as the truth, LS gets f0 again
@@ -761,6 +952,7 @@ bool LSFG4Pipeline::InterceptCropUnlocked(ID3D11DeviceContext* ctx, UINT tg_x, U
         }
         ctx->CopyResource(truth_mid_.Get(), tex.Get());
         ctx->CopyResource(tex.Get(), truth_prev_.Get());
+        dup_pair_ = true;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
         u0->GetDesc(&ud);
         truth_format_ = ud.Format;
@@ -768,6 +960,7 @@ bool LSFG4Pipeline::InterceptCropUnlocked(ID3D11DeviceContext* ctx, UINT tg_x, U
         truth_ = Truth::Wait;
     } else if (truth_ == Truth::Wait) { // f2: the next synthesis interpolates f0 -> f2
         truth_ = Truth::Dump;
+        if (--truth_pairs_left_ > 0 && copy_of(truth_next_)) ctx->CopyResource(truth_next_.Get(), tex.Get());
     }
     return true;
 }
@@ -778,7 +971,7 @@ void LSFG4Pipeline::DumpTruthMidUnlocked(ID3D11DeviceContext* ctx, ID3D11Compute
                                          ID3D11ShaderResourceView* raw_flow_b, UINT tg_x, UINT tg_y, UINT tg_z) {
     CreateDirectoryW(dump_dir_.c_str(), nullptr);
     wchar_t prefix[16]{};
-    swprintf(prefix, 16, L"\\f%02d_", dump_index_);
+    swprintf(prefix, 16, L"\\f%02d_%ls", dump_index_, dump_tag_);
     const std::wstring p = dump_dir_ + prefix;
     if (!DumpTexture2D(ctx, truth_mid_.Get(), truth_format_, truth_mip_, p + L"truth.dds")) {
         LogMessage(L"WARN", L"LSFG4 truth capture: truth frame not written");
@@ -834,10 +1027,28 @@ void LSFG4Pipeline::DumpTruthMidUnlocked(ID3D11DeviceContext* ctx, ID3D11Compute
 
     ID3D11Buffer* cbs[] = {mid_cb.Get()};
     ctx->CSSetConstantBuffers(0, 1, cbs);
+    const bool temporal = lsfg4.Get() == cs_synthesis_temporal_.Get() || lsfg4.Get() == cs_synthesis_select_.Get();
+    if (temporal) { // C_T carried to t = 0.5 too (the frame itself used its own sub-frame phase)
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> flow_a;
+        ctx->CSGetShaderResources(2, 1, flow_a.GetAddressOf());
+        RunTemporalPriorUnlocked(ctx, flow_a.Get(), false);
+        // Binding prior_tex_ as the resolve's UAV made the runtime unbind it from t9: bind it again.
+        ID3D11ShaderResourceView* t9[] = {prior_srv_.Get()};
+        ctx->CSSetShaderResources(9, 1, t9);
+        ctx->CSSetShader(lsfg4.Get(), nullptr, 0);
+        // The GPU's own C_T inputs, so the emulator checks the carry and the synthesis ports separately.
+        DumpTexture2D(ctx, history_tex_[history_cur_].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 0, p + L"history.dds");
+        DumpTexture2D(ctx, prior_tex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 0, p + L"prior.dds");
+    }
     ID3D11UnorderedAccessView* uavs[] = {mid_uav.Get()};
     ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
-    DumpTexture2D(ctx, mid_tex.Get(), ud.Format, mip, p + L"mid_lsfg4.dds");
+    DumpTexture2D(ctx, mid_tex.Get(), ud.Format, mip, p + (temporal ? L"mid_lsfg5.dds" : L"mid_lsfg4.dds"));
+    if (temporal && cs_synthesis_fast_) { // LSFG 4 on the same pair, so C_T is scored against it
+        ctx->CSSetShader(cs_synthesis_fast_.Get(), nullptr, 0);
+        CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
+        DumpTexture2D(ctx, mid_tex.Get(), ud.Format, mip, p + L"mid_lsfg4.dds");
+    }
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cur_t23[2];
     ctx->CSGetShaderResources(2, 2, reinterpret_cast<ID3D11ShaderResourceView**>(cur_t23));
     ID3D11ShaderResourceView* raw[] = {raw_flow_a, raw_flow_b};
@@ -856,8 +1067,10 @@ void LSFG4Pipeline::DumpTruthMidUnlocked(ID3D11DeviceContext* ctx, ID3D11Compute
 }
 
 void LSFG4Pipeline::StartDumpUnlocked(int frames) {
-    if (dump_dir_.empty() || dump_dir_.rfind(L"\\dumps\\") == std::wstring::npos) {
-        // One folder per session: hotkey bursts and timed captures continue its fNN numbering.
+    // fNN prefix full: a long session (video replay) continues in a new folder.
+    const bool full = dump_index_ + frames > 99 && dump_dir_.rfind(L"\\dumps\\") != std::wstring::npos;
+    if (full || dump_dir_.empty() || dump_dir_.rfind(L"\\dumps\\") == std::wstring::npos) {
+        // One folder per game (timed captures, see PollDumpHotkeyUnlocked); hotkey bursts continue its fNN numbering.
         const std::wstring base = ModDataDirectory();
         if (base.empty()) return;
         SYSTEMTIME st{};
@@ -866,12 +1079,31 @@ void LSFG4Pipeline::StartDumpUnlocked(int frames) {
         swprintf(name, 32, L"%04u%02u%02u_%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         CreateDirectoryW(base.c_str(), nullptr);
         CreateDirectoryW((base + L"\\dumps").c_str(), nullptr);
-        dump_dir_ = base + L"\\dumps\\" + name;
+        dump_dir_ = base + L"\\dumps\\" + name + (dump_game_.empty() ? L"" : L"_" + dump_game_);
         dump_index_ = 0;
     }
     if (dump_index_ + frames > 99) return; // fNN prefix
     dump_left_ = frames;
     LogMessage(L"INFO", L"LSFG4 flow capture: dumping %d generated frame(s) to %s", frames, dump_dir_.c_str());
+}
+
+// Exe name (no extension) of the foreground window's process; L"" when it is Lossless Scaling itself.
+static std::wstring ForegroundGameName() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    if (!pid || pid == GetCurrentProcessId()) return L"";
+    std::wstring name = L"game";
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t path[MAX_PATH];
+        DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+            const std::wstring p(path, n);
+            const std::wstring file = p.substr(p.find_last_of(L'\\') + 1);
+            name = file.substr(0, file.rfind(L'.'));
+        }
+        CloseHandle(h);
+    }
+    return name;
 }
 
 void LSFG4Pipeline::PollDumpHotkeyUnlocked() {
@@ -881,14 +1113,24 @@ void LSFG4Pipeline::PollDumpHotkeyUnlocked() {
                       (GetAsyncKeyState(VK_SHIFT) & 0x8000);
     if (down && !dump_key_down_ && dump_left_ == 0) StartDumpUnlocked(kDumpFrames);
     dump_key_down_ = down;
-    if (config_.lsfg4_flow_capture_seconds > 0 && dump_left_ == 0 && truth_ == Truth::Idle && auto_dumps_ < kMaxAutoDumps) {
+    if (config_.lsfg4_flow_capture_seconds > 0 && dump_left_ == 0 && truth_ == Truth::Idle) {
         const ULONGLONG now = GetTickCount64();
+        const ULONGLONG every = ULONGLONG(config_.lsfg4_flow_capture_seconds) * 1000;
         if (next_auto_dump_ms_ == 0) {
-            next_auto_dump_ms_ = now + ULONGLONG(config_.lsfg4_flow_capture_seconds) * 1000; // skip start-up frames
+            next_auto_dump_ms_ = now + every; // skip start-up frames
         } else if (now >= next_auto_dump_ms_) {
-            next_auto_dump_ms_ = now + ULONGLONG(config_.lsfg4_flow_capture_seconds) * 1000;
+            next_auto_dump_ms_ = now + every;
+            const std::wstring game = ForegroundGameName();
+            if (game.empty()) return; // Lossless Scaling itself in front: not game frames
+            if (game != dump_game_) { // one folder (and FlowCaptureMax budget) per game: scenarios never mix
+                dump_game_ = game;
+                dump_dir_.clear();
+                auto_dumps_ = 0;
+            }
+            if (auto_dumps_ >= config_.lsfg4_flow_capture_max) return;
             ++auto_dumps_;
-            truth_ = Truth::Arm; // ground-truth capture over the next 3 source frames
+            truth_ = Truth::Arm; // ground-truth capture over the next 3 (burst: 5) source frames
+            truth_pairs_left_ = config_.lsfg4_flow_capture_burst;
         }
     }
 }
@@ -897,7 +1139,7 @@ void LSFG4Pipeline::DumpSynthesisUnlocked(ID3D11DeviceContext* ctx, ID3D11Shader
                                           ID3D11ShaderResourceView* raw_flow_b, bool smoothed) {
     CreateDirectoryW(dump_dir_.c_str(), nullptr);
     wchar_t prefix[16]{};
-    swprintf(prefix, 16, L"\\f%02d_", dump_index_);
+    swprintf(prefix, 16, L"\\f%02d_%ls", dump_index_, dump_tag_);
     const std::wstring p = dump_dir_ + prefix;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> t[5];
     for (UINT i = 0; i < 5; ++i) ctx->CSGetShaderResources(i, 1, t[i].GetAddressOf());
@@ -929,7 +1171,7 @@ void LSFG4Pipeline::DumpSynthesisUnlocked(ID3D11DeviceContext* ctx, ID3D11Shader
     if (!ok) {
         LogMessage(L"WARN", L"LSFG4 flow capture: frame %d incomplete (unsupported format or copy failure)", dump_index_);
     }
-    ++dump_index_;
+    if (!*dump_tag_) ++dump_index_; // fNN_prev_ shares NN with the pair that follows it
     if (--dump_left_ == 0) {
         LogMessage(L"INFO", L"LSFG4 flow capture: done (%d frames)", dump_index_);
     }

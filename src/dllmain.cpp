@@ -299,9 +299,9 @@ LSMOD_EXPORT BOOL WINAPI LsModInitialize(HMODULE target_lossless_dll) {
 }
 
 // ---- Managed UI bridge (LS2LSFG4.UiHook.dll startup hook) ----------------------------
-// API version 2: LS2 / LSFG 4 exposed as separate UI options.
+// API version 2: LS2 / LSFG 4 exposed as separate UI options; 3: + LSFG 5 (variant bit 4).
 LSMOD_EXPORT int __cdecl LsModGetApiVersion() {
-    return 2;
+    return 3;
 }
 
 LSMOD_EXPORT void __cdecl LsModRegisterVariantResolver(lsmod::VariantResolverFn fn) {

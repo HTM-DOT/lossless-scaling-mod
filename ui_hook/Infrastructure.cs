@@ -43,13 +43,14 @@ namespace LS2LSFG4.UiHook
     }
 
     /// <summary>
-    /// Per-profile variant flags (bit 1 = LS2, bit 2 = LSFG 4), persisted outside the app's own
+    /// Per-profile variant flags (bit 1 = LS2, bit 2 = LSFG 4, bit 4 = LSFG 5), persisted outside the app's own
     /// XML settings so LosslessScaling.dll's XmlSerializer never sees an unknown enum value.
     /// </summary>
     internal static class VariantStore
     {
         public const int BitLs2 = 1;
         public const int BitLsfg4 = 2;
+        public const int BitLsfg5 = 4;
 
         private static readonly object Gate = new object();
         private static Dictionary<string, int> _map;
@@ -163,9 +164,11 @@ namespace LS2LSFG4.UiHook
         }
     }
 
-    /// <summary>Bridge to the native proxy (Lossless.dll, LS2/LSFG4 mod API version 2).</summary>
+    /// <summary>Bridge to the native proxy (Lossless.dll, mod API version 2 = LS2/LSFG 4, 3 = + LSFG 5).</summary>
     internal static unsafe class NativeBridge
     {
+        public static int Version { get; private set; }
+
         [DllImport("Lossless.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern int LsModGetApiVersion();
 
@@ -177,6 +180,7 @@ namespace LS2LSFG4.UiHook
             try
             {
                 int version = LsModGetApiVersion();
+                Version = version;
                 if (version < 2)
                 {
                     Log.Write("Native mod API version " + version + " < 2: UI left untouched.");

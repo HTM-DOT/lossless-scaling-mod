@@ -26,6 +26,7 @@ inline constexpr int kFrameGenLSFG3 = 1;
 // Bits returned by the managed UI hook's resolver for the profile being applied.
 inline constexpr int kVariantBitLs2 = 1;
 inline constexpr int kVariantBitLsfg4 = 2;
+inline constexpr int kVariantBitLsfg5 = 4;
 
 // cdecl callback registered by the managed startup hook (LS2LSFG4.UiHook.dll).
 // Returns kVariantBit* flags for the profile currently being applied, or -1 if unknown.
@@ -78,15 +79,15 @@ public:
     void SetVariantResolver(VariantResolverFn fn) { resolver_.store(fn, std::memory_order_release); }
     bool HasVariantResolver() const { return resolver_.load(std::memory_order_acquire) != nullptr; }
     bool Ls2Active() const { return ls2_active_.load(std::memory_order_acquire); }
+    // True while the LSFG 4 pipeline replaces LSFG 3.1, as LSFG 4 or as LSFG 5 (Lsfg5Active()).
     bool Lsfg4Active() const { return lsfg4_active_.load(std::memory_order_acquire); }
+    bool Lsfg5Active() const { return lsfg5_active_.load(std::memory_order_acquire); }
     int ActiveVariantBits() const {
-        return (Ls2Active() ? kVariantBitLs2 : 0) | (Lsfg4Active() ? kVariantBitLsfg4 : 0);
+        return (Ls2Active() ? kVariantBitLs2 : 0) |
+               (Lsfg5Active() ? kVariantBitLsfg5 : (Lsfg4Active() ? kVariantBitLsfg4 : 0));
     }
     // Test hook: force the active variants without going through ApplySettings.
-    void ForceVariantsForTesting(bool ls2, bool lsfg4) {
-        ls2_active_.store(ls2, std::memory_order_release);
-        lsfg4_active_.store(lsfg4, std::memory_order_release);
-    }
+    void ForceVariantsForTesting(bool ls2, bool lsfg4, bool lsfg5 = false);
 
     // Re-applies context/device vtable hooks if the D3D11 runtime restored the originals
     // (it rebuilds the immediate-context table after a blocking Map(READ)). Cheap; called
@@ -198,6 +199,7 @@ private:
     std::atomic<VariantResolverFn> resolver_{nullptr};
     std::atomic<bool> ls2_active_{false};
     std::atomic<bool> lsfg4_active_{false};
+    std::atomic<bool> lsfg5_active_{false};
     std::atomic<ID3D11Device*> current_device_{nullptr};
 
     // Lossless.dll can own several devices at once (scaling device + cross-adapter capture

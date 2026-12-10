@@ -195,6 +195,7 @@ enum class Ls2DetailSource : uint8_t { Auto = 0, Cnn = 1, Fused = 2 };
 struct ModConfig {
     PipelineMode ls2_mode = PipelineMode::Option;
     PipelineMode lsfg4_mode = PipelineMode::Option;
+    PipelineMode lsfg5_mode = PipelineMode::Option; // LSFG 5 = the LSFG 4 pipeline with C_T + learned selector
     bool enable_capture_opt = true;
     bool enable_waitable_swapchain = false; // Off by default: LS keeps its own MaxFrameLatency control
     bool force_min16f_nvidia = true;
@@ -213,6 +214,9 @@ struct ModConfig {
     float lsfg4_logit_smoothing = 0.0f; // measured: ~1% gain for 16 extra samples; flow smoothing does the work
     float lsfg4_flow_smoothing = 1.0f;
     int lsfg4_flow_capture_seconds = 0; // >0: dump one generated frame every N s (debug, no hotkey needed)
+    int lsfg4_flow_capture_max = 40;    // timed captures per game (FlowCaptureMax)
+    int lsfg4_flow_capture_burst = 1;   // 2: also hold back f3, so the (f0, f2) pair is dumped as fNN_prev_ (temporal truth)
+    int lsfg4_temporal_prior = 0;       // 1: C_T, previous pair's winning flow as a third candidate; 2: + learned selector (LSFG5.md)
 
     bool telemetry_enabled = true;
     bool preserve_game_cursor_lock = true; // keep a game's point lock (right-drag camera) when LS ClipCursor is on
@@ -222,7 +226,7 @@ struct ModConfig {
     std::wstring shader_directory;
 
     bool Ls2Possible() const { return ls2_mode != PipelineMode::Off; }
-    bool Lsfg4Possible() const { return lsfg4_mode != PipelineMode::Off; }
+    bool Lsfg4Possible() const { return lsfg4_mode != PipelineMode::Off || lsfg5_mode != PipelineMode::Off; }
 };
 
 // Known RT_RCDATA SHA-256 inventory verified from Lossless.dll 3.2.2.0
