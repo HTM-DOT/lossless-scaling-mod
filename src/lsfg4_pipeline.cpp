@@ -538,6 +538,7 @@ bool LSFG4Pipeline::UpdateParamsBuffer(ID3D11DeviceContext* ctx, bool pre_smooth
     p.HudGuard = config_.lsfg4_hud_guard;
     p.OcclusionStart = config_.lsfg4_occlusion_start;
     p.GhostFree = config_.lsfg4_ghost_free;
+    p.EdgeSnap = config_.lsfg4_edge_snap;
     std::memcpy(mapped.pData, &p, sizeof(p));
     ctx->Unmap(params_cb_.Get(), 0);
     params_dirty_ = false;
@@ -762,7 +763,7 @@ bool LSFG4Pipeline::TryInterceptDispatch(
     bool half = false;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> orig_t6, orig_t7;
     if (cs_synthesis_fast_ && config_.lsfg4_logit_smoothing <= 0.0f && config_.lsfg4_occlusion_fallback <= 0.0f &&
-        config_.lsfg4_ghost_free <= 0.0f && (smooth || config_.lsfg4_flow_smoothing <= 0.0f)) {
+        config_.lsfg4_ghost_free <= 0.0f && config_.lsfg4_edge_snap <= 0.0f && (smooth || config_.lsfg4_flow_smoothing <= 0.0f)) {
         synth = cs_synthesis_fast_.Get();
         if (cs_synthesis_fast_half_ && config_.lsfg4_consistency_weight > 0.0f) {
             ID3D11ShaderResourceView* luma0 = FindLumaHalf(frame0.Get(), w0, h0);

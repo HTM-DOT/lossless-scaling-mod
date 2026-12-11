@@ -147,7 +147,7 @@ struct alignas(16) LSFG4ParamsCB {
     float HudGuard;           // >0: unchanged pixels (centre + 4 neighbours) are shown unwarped whatever the flow (static HUD/text)
     float OcclusionStart;     // Endpoint error where OcclusionFallback starts; full effect at +0.18 (default 0.12)
     float GhostFree;          // [0..1] one source per pixel (winning candidate, nearer endpoint when its ends disagree): no double images
-    float Pad0;
+    float EdgeSnap;           // [0..1] at motion edges use one neighbouring flow texel whole (best endpoint match) instead of the bilinear mix
     float Pad1;
     float Pad2;
 };
@@ -219,6 +219,7 @@ struct ModConfig {
     float lsfg4_flow_smoothing = 1.0f;
     float lsfg4_hud_guard = 0.0f;
     float lsfg4_occlusion_start = 0.12f; // lower = fallback to the nearest real frame acts on smaller errors (less halo, more judder)
+    float lsfg4_edge_snap = 0.0f;        // 1: pixels at a motion edge follow the object or the background, not a mix (less halo)
     float lsfg4_ghost_free = 0.0f;       // 1: never mix the two frames in one pixel (no ghosting; wrong flow shows as a shifted edge instead)
     int lsfg4_flow_capture_seconds = 0; // >0: dump one generated frame every N s (debug, no hotkey needed)
     int lsfg4_flow_capture_max = 40;    // timed captures per game (FlowCaptureMax)

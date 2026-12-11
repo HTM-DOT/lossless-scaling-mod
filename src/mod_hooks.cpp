@@ -483,6 +483,7 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     cfg.lsfg4_flow_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"FlowSmoothing", cfg.lsfg4_flow_smoothing), 0.0f, 1.0f);
     cfg.lsfg4_hud_guard = std::clamp(ReadIniFloat(ini, L"LSFG4", L"HudGuard", cfg.lsfg4_hud_guard), 0.0f, 1.0f);
     cfg.lsfg4_occlusion_start = std::clamp(ReadIniFloat(ini, L"LSFG4", L"OcclusionStart", cfg.lsfg4_occlusion_start), 0.02f, 0.30f);
+    cfg.lsfg4_edge_snap = std::clamp(ReadIniFloat(ini, L"LSFG4", L"EdgeSnap", cfg.lsfg4_edge_snap), 0.0f, 1.0f);
     cfg.lsfg4_ghost_free = std::clamp(ReadIniFloat(ini, L"LSFG4", L"GhostFree", cfg.lsfg4_ghost_free), 0.0f, 1.0f);
     cfg.lsfg4_flow_capture_seconds = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCapture", 0, ini)), 0, 3600);
     cfg.lsfg4_flow_capture_max = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCaptureMax", 40, ini)), 1, 100000);
@@ -825,9 +826,9 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
     // One line per start with the values actually in effect, so a test can be matched to the
     // build and INI that produced it (an old DLL never prints GhostFree).
     LogMessage(L"INFO", L"config: LSFG4 mode=%d ConsistencyWeight=%.2f OcclusionFallback=%.2f OcclusionStart=%.2f "
-                        L"GhostFree=%.2f HudGuard=%.2f FlowSmoothing=%.2f TemporalPrior=%d | LS2 Sharpness=%.2f | shaders=%ls",
+                        L"GhostFree=%.2f EdgeSnap=%.2f HudGuard=%.2f FlowSmoothing=%.2f TemporalPrior=%d | LS2 Sharpness=%.2f | shaders=%ls",
                static_cast<int>(config_.lsfg4_mode), config_.lsfg4_consistency_weight, config_.lsfg4_occlusion_fallback,
-               config_.lsfg4_occlusion_start, config_.lsfg4_ghost_free, config_.lsfg4_hud_guard, config_.lsfg4_flow_smoothing,
+               config_.lsfg4_occlusion_start, config_.lsfg4_ghost_free, config_.lsfg4_edge_snap, config_.lsfg4_hud_guard, config_.lsfg4_flow_smoothing,
                config_.lsfg4_temporal_prior, config_.ls2_sharpness, config_.shader_directory.c_str());
     Telemetry::Instance().Configure(config_.telemetry_enabled, ModDataDirectory());
     ls2_ = std::make_unique<LS2Pipeline>(config_);
