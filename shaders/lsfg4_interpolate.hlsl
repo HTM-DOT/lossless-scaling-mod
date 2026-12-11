@@ -194,16 +194,15 @@ bool StaticLockAllowed(float2 uv, float2 dim, float flowSq)
 // [LSFG4] EdgeSnap. The flow is computed at a lower resolution and read with bilinear filtering,
 // so in the 1..2 px band around a moving high-contrast edge the vector is an average of the
 // object's motion and the background's, right for neither: that band is the halo. Where the four
-// flow texels near a pixel disagree, try each of them whole and keep the one whose two
+// flow texels around a pixel clearly disagree, try each of them whole and keep the one whose two
 // endpoints match best, so every pixel follows either the object or the background.
+// Cost: 4 loads per pixel; the 10 extra taps run only on real motion edges (a gap of more than
+// 1 px and more than a quarter of the motion), not on every pixel of a panning camera.
 float EndpointErr(float2 pix, float4 f, float2 dim, float ts, float its)
 {
     const float2 u0 = (pix + f.xy * (2.0f * ts)) / dim;
     const float2 u1 = (pix + f.zw * (2.0f * its)) / dim;
-    const float2 h = 0.5f / dim;
-    // The centre tap keeps a thin line visible; the small patch keeps flat areas stable.
-    return abs(PerceptualLuma(Frame0Tex.SampleLevel(Sampler, u0, 0.0f).rgb) - PerceptualLuma(Frame1Tex.SampleLevel(Sampler, u1, 0.0f).rgb)) +
-           0.5f * abs(PatchLuma(Frame0Tex, u0, h) - PatchLuma(Frame1Tex, u1, h));
+    return abs(PerceptualLuma(Frame0Tex.SampleLevel(Sampler, u0, 0.0f).rgb) - PerceptualLuma(Frame1Tex.SampleLevel(Sampler, u1, 0.0f).rgb));
 }
 
 float4 SnapFlowAtEdge(Texture2D<float4> tex, float4 f, float2 pix, float2 uv, float2 dim, float ts, float its)
@@ -211,27 +210,27 @@ float4 SnapFlowAtEdge(Texture2D<float4> tex, float4 f, float2 pix, float2 uv, fl
     uint2 fdim;
     tex.GetDimensions(fdim.x, fdim.y);
     const int2 mx = int2(fdim) - 1;
-    const int2 b = int2(floor(uv * float2(fdim) - 0.5f));
-    // The 2x2 texels around the pixel plus one more on each side: a pixel deep inside a texel
-    // that carries the wrong motion can still reach the right vector one texel further out.
-    static const int2 kSnapOffs[8] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1),
-                                       int2(-1, 0), int2(2, 1), int2(1, -1), int2(0, 2) };
-    float4 c[8];
+    const int2 b = clamp(int2(floor(uv * float2(fdim) - 0.5f)), int2(0, 0), mx);
+    const int2 b1 = min(b + 1, mx);
+    float4 c[4];
+    c[0] = tex.Load(int3(b, 0)) * ResolutionInvScale;
+    c[1] = tex.Load(int3(b1.x, b.y, 0)) * ResolutionInvScale;
+    c[2] = tex.Load(int3(b.x, b1.y, 0)) * ResolutionInvScale;
+    c[3] = tex.Load(int3(b1, 0)) * ResolutionInvScale;
+    float spread = 0.0f, mag = 0.0f;
     [unroll]
-    for (int k = 0; k < 8; ++k) c[k] = tex.Load(int3(clamp(b + kSnapOffs[k], int2(0, 0), mx), 0)) * ResolutionInvScale;
-    float spread = 0.0f;
-    [unroll]
-    for (int i = 1; i < 8; ++i)
+    for (int i = 0; i < 4; ++i)
     {
-        const float4 d = c[i] - c[0];
+        const float4 d = c[i] - c[(i + 1) & 3];
         spread = max(spread, dot(d, d));
+        mag = max(mag, dot(c[i], c[i]));
     }
     [branch]
-    if (spread < 0.25f) return f; // all agree within 0.5 px: no motion edge here
+    if (spread < max(1.0f, 0.0625f * mag)) return f; // no motion edge here: keep the cheap path
     float best = EndpointErr(pix, f, dim, ts, its);
     float4 bestF = f;
     [unroll]
-    for (int j = 0; j < 8; ++j)
+    for (int j = 0; j < 4; ++j)
     {
         const float e = EndpointErr(pix, c[j], dim, ts, its);
         if (e + 0.01f < best) { best = e; bestF = c[j]; } // clear wins only, so the choice does not flicker
