@@ -263,6 +263,12 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
                LogitsTex.SampleLevel(Sampler, uvB1 + float2(0, o.y), 0.0f).w + LogitsTex.SampleLevel(Sampler, uvB1 - float2(0, o.y), 0.0f).w;
         logits = lerp(logits, 0.5f * logits + 0.125f * nb, saturate(LogitSmoothing));
     }
+    // Robust mode: an endpoint outside the frame reads the clamped border pixel (streaks at the
+    // screen edge on fast pans), as RunSynthesisFast already handles with InFrame(). Pushing its
+    // logit down by 64 gives it ~zero softmax weight; when valid the logit is unchanged, so this
+    // costs no extra live registers and ConsistencyWeight = 0 stays bit-identical to Shader 256.
+    if (ConsistencyWeight > 0.0f)
+        logits += (float4(InFrame(uvA0), InFrame(uvA1), InFrame(uvB0), InFrame(uvB1)) - 1.0f) * 64.0f;
 
     const float4 cA0 = Frame0Tex.SampleLevel(Sampler, uvA0, 0.0f);
     const float4 cB0 = Frame0Tex.SampleLevel(Sampler, uvB0, 0.0f);
@@ -283,8 +289,9 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
         const float pA1 = (PerceptualLuma(cA1.rgb) + PatchLuma(Frame1Tex, uvA1, h)) * 0.5f;
         const float pB0 = (PerceptualLuma(cB0.rgb) + PatchLuma(Frame0Tex, uvB0, h)) * 0.5f;
         const float pB1 = (PerceptualLuma(cB1.rgb) + PatchLuma(Frame1Tex, uvB1, h)) * 0.5f;
-        errA = abs(pA0 - pA1);
-        errB = abs(pB0 - pB1);
+        // An off-screen endpoint has no meaningful disagreement (same rule as RunSynthesisFast).
+        errA = abs(pA0 - pA1) * (InFrame(uvA0) * InFrame(uvA1));
+        errB = abs(pB0 - pB1) * (InFrame(uvB0) * InFrame(uvB1));
         // Relative test: only the EXCESS error over the better candidate is penalised, scaled by
         // that best error, so textured areas (where both endpoints differ a little) stay neutral
         // while a candidate whose endpoints clearly disagree loses to the consistent one.
@@ -318,13 +325,18 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
     if (GhostFree > 0.0f)
     {
         // A ghost is two copies of an object mixed into one pixel. Keep only the winning
-        // candidate, and where its two endpoints disagree keep only the nearer one: a pixel
-        // that comes from a single place in a single frame cannot show a double image.
+        // candidate, and where its two endpoints disagree keep only ONE of them. Which one comes
+        // from the per-endpoint weights (Shader 256's logits): at an occlusion only one frame
+        // shows the right content. "The nearer frame" is no choice at 2x (ts = 0.5 always picked
+        // frame 1) and painted the occluding object over the background ahead of it: a halo
+        // |V|/2 wide on every moving edge.
         const bool pickA = (w.x + w.y) >= (w.z + w.w);
         const float4 e0 = pickA ? cA0 : cB0;
         const float4 e1 = pickA ? cA1 : cB1;
+        const float t0 = (pickA ? w.x : w.z) * its;
+        const float t1 = (pickA ? w.y : w.w) * ts;
         const float disagree = (ConsistencyWeight > 0.0f) ? smoothstep(0.03f, 0.10f, pickA ? errA : errB) : 1.0f;
-        const float4 oneSrc = lerp(lerp(e0, e1, ts), nearFrame0 ? e0 : e1, disagree);
+        const float4 oneSrc = lerp(lerp(e0, e1, t1 / max(t0 + t1, 1e-30f)), (t0 >= t1) ? e0 : e1, disagree);
         result = lerp(result, oneSrc, saturate(GhostFree));
     }
     if (OcclusionFallback > 0.0f)
@@ -332,8 +344,12 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
         const float bothBad = (ConsistencyWeight > 0.0f) ? smoothstep(OcclusionStart, OcclusionStart + 0.18f, min(errA, errB)) : 0.0f;
         if (bothBad > 0.0f)
         {
-            const float4 nearest = nearFrame0 ? Frame0Tex.SampleLevel(Sampler, uv, 0.0f)
-                                              : Frame1Tex.SampleLevel(Sampler, uv, 0.0f);
+            // Unwarped real frame, taken from the side the endpoint weights trust (the side where
+            // the content is visible), not the "nearer" one: at 2x that was always frame 1 and
+            // pasted the object's future silhouette over the background ahead of it.
+            const bool favour0 = (w.x + w.z) * its >= (w.y + w.w) * ts;
+            const float4 nearest = favour0 ? Frame0Tex.SampleLevel(Sampler, uv, 0.0f)
+                                           : Frame1Tex.SampleLevel(Sampler, uv, 0.0f);
             result = lerp(result, nearest, bothBad * saturate(OcclusionFallback));
         }
     }
