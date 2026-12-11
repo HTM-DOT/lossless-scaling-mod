@@ -481,6 +481,7 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     cfg.lsfg4_occlusion_fallback = std::clamp(ReadIniFloat(ini, L"LSFG4", L"OcclusionFallback", cfg.lsfg4_occlusion_fallback), 0.0f, 1.0f);
     cfg.lsfg4_logit_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"LogitSmoothing", cfg.lsfg4_logit_smoothing), 0.0f, 1.0f);
     cfg.lsfg4_flow_smoothing = std::clamp(ReadIniFloat(ini, L"LSFG4", L"FlowSmoothing", cfg.lsfg4_flow_smoothing), 0.0f, 1.0f);
+    cfg.lsfg4_hud_guard = std::clamp(ReadIniFloat(ini, L"LSFG4", L"HudGuard", cfg.lsfg4_hud_guard), 0.0f, 1.0f);
     cfg.lsfg4_flow_capture_seconds = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCapture", 0, ini)), 0, 3600);
     cfg.lsfg4_flow_capture_max = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCaptureMax", 40, ini)), 1, 100000);
     cfg.lsfg4_flow_capture_burst = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"LSFG4", L"FlowCaptureBurst", 1, ini)), 1, 2);

@@ -535,6 +535,7 @@ bool LSFG4Pipeline::UpdateParamsBuffer(ID3D11DeviceContext* ctx, bool pre_smooth
     p.LogitSmoothing = config_.lsfg4_logit_smoothing;
     p.FlowSmoothing = config_.lsfg4_flow_smoothing;
     p.PreSmoothed = pre_smoothed ? 1.0f : 0.0f;
+    p.HudGuard = config_.lsfg4_hud_guard;
     std::memcpy(mapped.pData, &p, sizeof(p));
     ctx->Unmap(params_cb_.Get(), 0);
     params_dirty_ = false;
@@ -841,8 +842,9 @@ bool LSFG4Pipeline::TryInterceptDispatch(
     return true;
 }
 
-void LSFG4Pipeline::SetParamsForTesting(float consistency_weight, float scene_cut_threshold, float occlusion_fallback, float logit_smoothing, float flow_smoothing) {
+void LSFG4Pipeline::SetParamsForTesting(float consistency_weight, float scene_cut_threshold, float occlusion_fallback, float logit_smoothing, float flow_smoothing, float hud_guard) {
     std::lock_guard lock(mutex_);
+    config_.lsfg4_hud_guard = hud_guard;
     config_.lsfg4_logit_smoothing = logit_smoothing;
     config_.lsfg4_flow_smoothing = flow_smoothing;
     config_.lsfg4_consistency_weight = consistency_weight;

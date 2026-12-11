@@ -299,14 +299,16 @@ void WriteReconstructOut(uint2 xy, float3 base, float delta, float lo, float hi,
     const float Cb = base.b - Y; // B - Y
     float Yo = Y + delta;
 
-    if (DeringingStrength > 0.0f || Sharpness > 0.0f)
+    if (Sharpness > 0.0f)
     {
-        if (Sharpness > 0.0f)
-        {
-            const float contrast = hi - lo;
-            const float amount = Sharpness * 0.5f * saturate(1.0f - contrast * 2.0f);
-            Yo += (Yo - lAvg4) * amount;
-        }
+        // RCAS idea (FSR 1): sharpen up to the local 2x2 input hull, never past it, so no new halo
+        // appears. It now acts at full strength on high-contrast edges such as UI text; the old
+        // version faded out above 0.5 contrast, i.e. exactly on text, and left it soft.
+        const float sharp = Yo + (Yo - lAvg4) * Sharpness;
+        Yo = clamp(sharp, min(lo, Yo), max(hi, Yo));
+    }
+    if (DeringingStrength > 0.0f)
+    {
         const float clamped = clamp(Yo, lo, hi);
         Yo = lerp(Yo, clamped, saturate(DeringingStrength));
     }

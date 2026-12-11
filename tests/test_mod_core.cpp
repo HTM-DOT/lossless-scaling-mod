@@ -15,6 +15,7 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -220,6 +221,7 @@ void TestSha256AndIniConfig() {
     CHECK(!lsmod::ModConfig{}.lsfg4_intel_performance_flow, "Intel must use LSFG 3.1's normal flow by default");
     CHECK(!def.lsfg4_intel_performance_flow, "IntelPerformanceFlow must default off when the INI omits it");
     CHECK(def.lsfg4_flow_capture_seconds == 0, "FlowCapture must default off when the INI omits it");
+    CHECK(def.lsfg4_hud_guard == 0.0f, "HudGuard must default off (previous behaviour) when the INI omits it");
 
     WritePrivateProfileStringW(L"LS2", L"Mode", L"replace", ini_file);
     WritePrivateProfileStringW(L"LS2", L"AntiAliasing", L"0.4", ini_file);
@@ -227,6 +229,7 @@ void TestSha256AndIniConfig() {
     WritePrivateProfileStringW(L"LSFG4", L"Enable", L"0", ini_file); // V1 key -> Off
     WritePrivateProfileStringW(L"LSFG4", L"ConsistencyWeight", L"9.0", ini_file); // clamped to 4
     WritePrivateProfileStringW(L"Capture", L"MaxFrameLatency", L"2", ini_file);
+    WritePrivateProfileStringW(L"LSFG4", L"HudGuard", L"3.0", ini_file); // clamped to 1
     const lsmod::ModConfig cfg = lsmod::LoadModConfigFromIni(ini_file);
     DeleteFileW(ini_file);
     CHECK(cfg.ls2_mode == lsmod::PipelineMode::Replace, "Mode=replace parse failed");
@@ -235,6 +238,7 @@ void TestSha256AndIniConfig() {
     CHECK(cfg.lsfg4_mode == lsmod::PipelineMode::Off, "V1 Enable=0 must map to Off");
     CHECK(cfg.lsfg4_consistency_weight == 4.0f, "ConsistencyWeight must clamp to 4");
     CHECK(cfg.max_frame_latency == 2u, "MaxFrameLatency parse failed");
+    CHECK(cfg.lsfg4_hud_guard == 1.0f, "HudGuard must clamp to 1");
     std::puts("[PASS] TestSha256AndIniConfig");
 }
 
@@ -824,6 +828,7 @@ void TestLs2QualityVsGroundTruth(WarpEnv& env, HMODULE ori) {
     const QualityScore ls1 = run(false, 0, 0.0f, 0.0f, 0.0f, 0.0f);
     const QualityScore ls2_noaa = run(true, 1, def.ls2_sharpness, def.ls2_deringing, 0.0f, def.ls2_detail_strength);
     const QualityScore q_ls2 = run(true, 1, def.ls2_sharpness, def.ls2_deringing, def.ls2_antialiasing, def.ls2_detail_strength);
+    const QualityScore q_sharp = run(true, 1, 0.30f, def.ls2_deringing, def.ls2_antialiasing, def.ls2_detail_strength); // shipped INI
     if (std::getenv("LSMOD_SWEEP")) {
         for (uint32_t mode : {0u, 1u})
             for (float aa : {0.0f, 0.5f, 0.8f, 1.0f})
@@ -849,10 +854,17 @@ void TestLs2QualityVsGroundTruth(WarpEnv& env, HMODULE ori) {
     row("LS1 Balanced (real shaders)", ls1);
     row("LS2 without AA", ls2_noaa);
     row("LS2 default (AA + edge-adaptive + dering)", q_ls2);
+    row("LS2 + Sharpness 0.30 (shipped INI)", q_sharp);
     row2("bilinear", bil);
     row2("LS1 Balanced (real shaders)", ls1);
     row2("LS2 without AA", ls2_noaa);
     row2("LS2 default", q_ls2);
+    row2("LS2 + Sharpness 0.30", q_sharp);
+    // Hull-limited sharpening: narrower edges, no new staircase, texture contrast still bounded.
+    CHECK(q_sharp.width_px <= q_ls2.width_px + 1e-3f, "Sharpness must not widen edges");
+    CHECK(q_sharp.jag_px < q_ls2.jag_px * 1.10f, "Sharpness must not bring the staircase back");
+    CHECK(q_sharp.tex_energy < 1.65f, "Sharpness must keep texture contrast bounded (no halos)");
+    CHECK(q_sharp.de_edges < ls1.de_edges, "Sharpness must keep edge colour error below LS1");
     CHECK(q_ls2.edge_psnr > ls1.edge_psnr + 0.5f, "LS2 must beat LS1 on edges by > 0.5 dB");
     // Steam ls2_upscale.hlsl (simpler edge metric, no texture-preserving kernel) measured here:
     // edge-PSNR 21.38 vs bilinear 21.46, texture corr 0.833 (bilinear 0.970, LS1 0.903),
@@ -1006,6 +1018,86 @@ void TestLsfg4AgainstRealShader256(WarpEnv& env, HMODULE ori) {
                     e256, e_off, e_on);
         CHECK(std::fabs(e_off - e256) < 1e-3f, "consistency 0 must equal Shader 256");
         CHECK(e_on < e256 * 0.45f, "LSFG4 consistency must remove most wrong-candidate artefacts");
+        hooks.ForceVariantsForTesting(false, false);
+    }
+
+    // HUD test: static high-contrast "text" (1 px bars) over a background panning 6 px per real frame
+    // (an odd half-shift of 3 px flips the bar phase, so a warped HUD is clearly wrong).
+    // Both candidate flows carry the background's motion over the HUD too (the flow is low resolution),
+    // so plain synthesis warps the text. HudGuard must keep it in place without hurting the background.
+    {
+        auto bg_at = [](float x, float y, float* o) {
+            o[0] = 0.5f + 0.35f * std::sin(x * 0.9f) * std::cos(y * 0.7f);
+            o[1] = 0.5f + 0.35f * std::sin(x * 0.37f + y * 0.21f);
+            o[2] = ((static_cast<int>(std::floor(x / 3.0f)) + static_cast<int>(std::floor(y / 3.0f))) & 1) ? 0.8f : 0.2f;
+            o[3] = 1.0f;
+        };
+        auto is_hud = [](uint32_t x, uint32_t y) { return x >= 30 && x < 62 && y >= 20 && y < 32; };
+        auto hud_at = [](uint32_t x, uint32_t, float* o) {
+            const float v = (x & 1) ? 0.95f : 0.05f;
+            o[0] = v; o[1] = v; o[2] = v; o[3] = 1.0f;
+        };
+        auto frame = [&](float shift) {
+            return MakeRgba16f(dev, W, H, fill([&](uint32_t x, uint32_t y, float* o) {
+                if (is_hud(x, y)) hud_at(x, y, o); else bg_at(x + 0.5f - shift, y + 0.5f, o); }));
+        };
+        Tex h0 = frame(0.0f), h1 = frame(6.0f);
+        Tex fa = MakeRgba16f(dev, W, H, fill([](uint32_t, uint32_t, float* o) { o[0] = -3; o[1] = 0; o[2] = 3; o[3] = 0; }));
+        Tex lgt = MakeRgba16f(dev, W, H, fill([](uint32_t, uint32_t, float* o) { o[0] = 0; o[1] = 0; o[2] = 0; o[3] = 0; }));
+        std::vector<float> truth(W * H * 4);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                float* o = &truth[(y * W + x) * 4];
+                if (is_hud(x, y)) hud_at(x, y, o); else bg_at(x + 0.5f - 3.0f, y + 0.5f, o);
+            }
+        // Returns {RMSE inside the HUD (1 px margin), RMSE on the background away from the HUD and the borders}.
+        auto run_hud = [&]() {
+            lsmod::LSFG3_CB cb{};
+            cb.ResolutionInvScale = 1.0f;
+            cb.Timestamp = 0.5f;
+            auto b0 = MakeCb(dev, &cb, sizeof(cb));
+            ClearCsState(ctx);
+            ID3D11Buffer* cbs[] = {b0.Get()};
+            ID3D11ShaderResourceView* srvs[] = {h0.srv.Get(), h1.srv.Get(), fa.srv.Get(), fa.srv.Get(), lgt.srv.Get()};
+            ID3D11SamplerState* samps[] = {samp.Get(), samp.Get()};
+            ID3D11UnorderedAccessView* uavs[] = {out.uav.Get()};
+            ctx->CSSetConstantBuffers(0, 1, cbs);
+            ctx->CSSetShaderResources(0, 5, srvs);
+            ctx->CSSetSamplers(0, 2, samps);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->CSSetShader(cs256.Get(), nullptr, 0);
+            ctx->Dispatch((W + 15) / 16, (H + 15) / 16, 1);
+            ClearCsState(ctx);
+            const auto img = ReadbackF32(dev, ctx, out.tex.Get());
+            double se_hud = 0.0, se_bg = 0.0;
+            size_t n_hud = 0, n_bg = 0;
+            for (uint32_t y = 4; y + 4 < H; ++y)
+                for (uint32_t x = 12; x + 12 < W; ++x) {
+                    const bool inner = x >= 31 && x < 61 && y >= 21 && y < 31;
+                    const bool far_bg = !(x >= 18 && x < 74 && y >= 14 && y < 38); // background warps never reach the HUD
+                    if (!inner && !far_bg) continue;
+                    for (int c = 0; c < 3; ++c) {
+                        const double d = img[(y * W + x) * 4 + c] - truth[(y * W + x) * 4 + c];
+                        if (inner) { se_hud += d * d; ++n_hud; } else { se_bg += d * d; ++n_bg; }
+                    }
+                }
+            return std::pair<float, float>(static_cast<float>(std::sqrt(se_hud / std::max<size_t>(n_hud, 1))),
+                                           static_cast<float>(std::sqrt(se_bg / std::max<size_t>(n_bg, 1))));
+        };
+        hooks.ForceVariantsForTesting(false, true);
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f, 0.0f, 0.0f);
+        const auto off = run_hud();
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f, 0.0f, 1.0f);
+        const auto on = run_hud();
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f, 0.0f, 1.0f, 1.0f); // INI defaults (flow smoothing on)
+        const auto on_def = run_hud();
+        std::printf("       HUD test RMSE (HUD | background): HudGuard 0 %.4f | %.4f, HudGuard 1 %.4f | %.4f, INI defaults %.4f | %.4f\n",
+                    off.first, off.second, on.first, on.second, on_def.first, on_def.second);
+        CHECK(off.first > 0.05f, "HUD test must reproduce the warped-HUD artefact without HudGuard");
+        CHECK(on.first < off.first * 0.2f, "HudGuard must keep static HUD text in place");
+        CHECK(on_def.first < off.first * 0.2f, "HudGuard must keep static HUD text in place with flow smoothing on");
+        CHECK(on.second <= off.second * 1.02f + 1e-4f, "HudGuard must not hurt the moving background");
+        fg->SetParamsForTesting(1.0f, 0.30f, 0.0f);
         hooks.ForceVariantsForTesting(false, false);
     }
 
