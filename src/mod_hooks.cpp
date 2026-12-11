@@ -822,6 +822,13 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
         }
     }
 
+    // One line per start with the values actually in effect, so a test can be matched to the
+    // build and INI that produced it (an old DLL never prints GhostFree).
+    LogMessage(L"INFO", L"config: LSFG4 mode=%d ConsistencyWeight=%.2f OcclusionFallback=%.2f OcclusionStart=%.2f "
+                        L"GhostFree=%.2f HudGuard=%.2f FlowSmoothing=%.2f TemporalPrior=%d | LS2 Sharpness=%.2f | shaders=%ls",
+               static_cast<int>(config_.lsfg4_mode), config_.lsfg4_consistency_weight, config_.lsfg4_occlusion_fallback,
+               config_.lsfg4_occlusion_start, config_.lsfg4_ghost_free, config_.lsfg4_hud_guard, config_.lsfg4_flow_smoothing,
+               config_.lsfg4_temporal_prior, config_.ls2_sharpness, config_.shader_directory.c_str());
     Telemetry::Instance().Configure(config_.telemetry_enabled, ModDataDirectory());
     ls2_ = std::make_unique<LS2Pipeline>(config_);
     lsfg4_ = std::make_unique<LSFG4Pipeline>(config_);
