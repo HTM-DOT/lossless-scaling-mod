@@ -147,7 +147,7 @@ struct alignas(16) LSFG4ParamsCB {
     float HudGuard;           // >0: unchanged pixels (centre + 4 neighbours) are shown unwarped whatever the flow (static HUD/text)
     float OcclusionStart;     // Endpoint error where OcclusionFallback starts; full effect at +0.18 (default 0.12)
     float GhostFree;          // [0..1] one source per pixel (winning candidate, nearer endpoint when its ends disagree): no double images
-    float EdgeSnap;           // [0..1] at motion edges use one neighbouring flow texel whole (best endpoint match) instead of the bilinear mix
+    float EdgeSnap;           // [0..1] reserved: the current shader ignores it (EdgeSnap was removed)
     float Pad1;
     float Pad2;
 };

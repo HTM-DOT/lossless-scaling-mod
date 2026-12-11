@@ -26,10 +26,6 @@
 //   3. Optional occlusion fallback (off by default): where BOTH candidates are inconsistent,
 //      blend toward the nearest real frame instead of a smeared warp.
 
-// X4714 (temp registers x threads over the recommended budget) is a performance advisory, not a
-// bug; with D3DCOMPILE_WARNINGS_ARE_ERRORS it would make the whole file fail to compile.
-#pragma warning(disable : 4714)
-
 cbuffer cb : register(b0)
 {
     uint2 InputOffset;
@@ -54,7 +50,7 @@ cbuffer LSFG4ParamsCB : register(b1)
     float HudGuard;           // >0: show pixels whose cross neighbourhood is unchanged unwarped, whatever the flow
     float OcclusionStart;     // endpoint error where OcclusionFallback starts (full effect at +0.18)
     float GhostFree;          // 0..1: one source per pixel instead of a mix of both frames (no double images)
-    float EdgeSnap;           // 0..1: at motion edges take one neighbouring flow vector whole instead of an interpolated mix
+    float _GfPad0;
     float _GfPad1;
     float _GfPad2;
 };
@@ -195,53 +191,6 @@ bool StaticLockAllowed(float2 uv, float2 dim, float flowSq)
     return m < 0.015f;
 }
 
-// [LSFG4] EdgeSnap. The flow is computed at a lower resolution and read with bilinear filtering,
-// so in the 1..2 px band around a moving high-contrast edge the vector is an average of the
-// object's motion and the background's, right for neither: that band is the halo. Where the four
-// flow texels around a pixel clearly disagree, try each of them whole and keep the one whose two
-// endpoints match best, so every pixel follows either the object or the background.
-// Cost: 4 loads per pixel; the 10 extra taps run only on real motion edges (a gap of more than
-// 1 px and more than a quarter of the motion), not on every pixel of a panning camera.
-float EndpointErr(float2 pix, float4 f, float2 dim, float ts, float its)
-{
-    const float2 u0 = (pix + f.xy * (2.0f * ts)) / dim;
-    const float2 u1 = (pix + f.zw * (2.0f * its)) / dim;
-    return abs(PerceptualLuma(Frame0Tex.SampleLevel(Sampler, u0, 0.0f).rgb) - PerceptualLuma(Frame1Tex.SampleLevel(Sampler, u1, 0.0f).rgb));
-}
-
-float4 SnapFlowAtEdge(Texture2D<float4> tex, float4 f, float2 pix, float2 uv, float2 dim, float ts, float its)
-{
-    uint2 fdim;
-    tex.GetDimensions(fdim.x, fdim.y);
-    const int2 mx = int2(fdim) - 1;
-    const int2 b = clamp(int2(floor(uv * float2(fdim) - 0.5f)), int2(0, 0), mx);
-    // Spread from a running min/max (2 registers instead of keeping all four vectors live:
-    // CS_LSFG4_Synthesis is already close to the temp-register budget of a 256-thread group).
-    float4 lo = 1e30f, hi = -1e30f;
-    float mag = 0.0f;
-    [unroll]
-    for (int i = 0; i < 4; ++i)
-    {
-        const float4 c = tex.Load(int3(min(b + int2(i & 1, i >> 1), mx), 0)) * ResolutionInvScale;
-        lo = min(lo, c);
-        hi = max(hi, c);
-        mag = max(mag, dot(c, c));
-    }
-    const float4 range = hi - lo;
-    [branch]
-    if (dot(range, range) < max(1.0f, 0.0625f * mag)) return f; // no motion edge here: keep the cheap path
-    float best = EndpointErr(pix, f, dim, ts, its);
-    float4 bestF = f;
-    [unroll]
-    for (int j = 0; j < 4; ++j)
-    {
-        const float4 c = tex.Load(int3(min(b + int2(j & 1, j >> 1), mx), 0)) * ResolutionInvScale;
-        const float e = EndpointErr(pix, c, dim, ts, its);
-        if (e + 0.01f < best) { best = e; bestF = c; } // clear wins only, so the choice does not flicker
-    }
-    return lerp(f, bestF, saturate(EdgeSnap));
-}
-
 [numthreads(16, 16, 1)]
 void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
 {
@@ -261,12 +210,6 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
     {
         fA = BilateralFlow(FlowATex, uv, fA, dim);
         fB = BilateralFlow(FlowBTex, uv, fB, dim);
-    }
-    [branch]
-    if (EdgeSnap > 0.0f)
-    {
-        fA = SnapFlowAtEdge(FlowATex, fA, pix, uv, dim, ts, its);
-        fB = SnapFlowAtEdge(FlowBTex, fB, pix, uv, dim, ts, its);
     }
 
     const float flowSq = max(max(dot(fA.xy, fA.xy), dot(fA.zw, fA.zw)),
