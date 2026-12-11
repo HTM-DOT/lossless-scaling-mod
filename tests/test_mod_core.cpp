@@ -196,7 +196,7 @@ void TestAbiLayouts() {
     static_assert(offsetof(lsmod::LSFG3_CB, ResolutionInvScale) == 0x18);
     static_assert(offsetof(lsmod::LSFG3_CB, Timestamp) == 0x1C);
     static_assert(offsetof(lsmod::LSFG3_CB, UiThreshold) == 0x20);
-    static_assert(sizeof(lsmod::LSFG4ParamsCB) == 32);
+    static_assert(sizeof(lsmod::LSFG4ParamsCB) == 48);
     std::puts("[PASS] TestAbiLayouts");
 }
 
@@ -223,6 +223,7 @@ void TestSha256AndIniConfig() {
     CHECK(def.lsfg4_flow_capture_seconds == 0, "FlowCapture must default off when the INI omits it");
     CHECK(def.lsfg4_hud_guard == 0.0f, "HudGuard must default off (previous behaviour) when the INI omits it");
     CHECK(def.lsfg4_occlusion_start == 0.12f, "OcclusionStart must default to the previous fixed 0.12");
+    CHECK(def.lsfg4_ghost_free == 0.0f, "GhostFree must default off (previous behaviour)");
 
     WritePrivateProfileStringW(L"LS2", L"Mode", L"replace", ini_file);
     WritePrivateProfileStringW(L"LS2", L"AntiAliasing", L"0.4", ini_file);
@@ -232,6 +233,7 @@ void TestSha256AndIniConfig() {
     WritePrivateProfileStringW(L"Capture", L"MaxFrameLatency", L"2", ini_file);
     WritePrivateProfileStringW(L"LSFG4", L"HudGuard", L"3.0", ini_file); // clamped to 1
     WritePrivateProfileStringW(L"LSFG4", L"OcclusionStart", L"0.0", ini_file); // clamped to 0.02
+    WritePrivateProfileStringW(L"LSFG4", L"GhostFree", L"2.0", ini_file); // clamped to 1
     const lsmod::ModConfig cfg = lsmod::LoadModConfigFromIni(ini_file);
     DeleteFileW(ini_file);
     CHECK(cfg.ls2_mode == lsmod::PipelineMode::Replace, "Mode=replace parse failed");
@@ -242,6 +244,7 @@ void TestSha256AndIniConfig() {
     CHECK(cfg.max_frame_latency == 2u, "MaxFrameLatency parse failed");
     CHECK(cfg.lsfg4_hud_guard == 1.0f, "HudGuard must clamp to 1");
     CHECK(cfg.lsfg4_occlusion_start == 0.02f, "OcclusionStart must clamp to 0.02");
+    CHECK(cfg.lsfg4_ghost_free == 1.0f, "GhostFree must clamp to 1");
     std::puts("[PASS] TestSha256AndIniConfig");
 }
 

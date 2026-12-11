@@ -49,6 +49,10 @@ cbuffer LSFG4ParamsCB : register(b1)
     float PreSmoothed;        // 1.0 when CS_LSFG4_SmoothFlow already filtered t2/t3 at flow res
     float HudGuard;           // >0: show pixels whose cross neighbourhood is unchanged unwarped, whatever the flow
     float OcclusionStart;     // endpoint error where OcclusionFallback starts (full effect at +0.18)
+    float GhostFree;          // 0..1: one source per pixel instead of a mix of both frames (no double images)
+    float _GfPad0;
+    float _GfPad1;
+    float _GfPad2;
 };
 
 SamplerState Sampler  : register(s0);
@@ -272,7 +276,7 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
     // texture and made the candidate choice flicker pixel-to-pixel (small shimmering artefacts).
     float errA = 0.0f, errB = 0.0f;
     [branch]
-    if (ConsistencyWeight > 0.0f && (OcclusionFallback > 0.0f || dot(fA - fB, fA - fB) > 1e-4f))
+    if (ConsistencyWeight > 0.0f && (OcclusionFallback > 0.0f || GhostFree > 0.0f || dot(fA - fB, fA - fB) > 1e-4f))
     {
         const float2 h = 0.5f / dim;
         const float pA0 = (PerceptualLuma(cA0.rgb) + PatchLuma(Frame0Tex, uvA0, h)) * 0.5f;
@@ -311,6 +315,18 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
 
     // --- LSFG 4: failure fallbacks ---------------------------------------------------------
     const bool nearFrame0 = ts < 0.5f;
+    if (GhostFree > 0.0f)
+    {
+        // A ghost is two copies of an object mixed into one pixel. Keep only the winning
+        // candidate, and where its two endpoints disagree keep only the nearer one: a pixel
+        // that comes from a single place in a single frame cannot show a double image.
+        const bool pickA = (w.x + w.y) >= (w.z + w.w);
+        const float4 e0 = pickA ? cA0 : cB0;
+        const float4 e1 = pickA ? cA1 : cB1;
+        const float disagree = (ConsistencyWeight > 0.0f) ? smoothstep(0.03f, 0.10f, pickA ? errA : errB) : 1.0f;
+        const float4 oneSrc = lerp(lerp(e0, e1, ts), nearFrame0 ? e0 : e1, disagree);
+        result = lerp(result, oneSrc, saturate(GhostFree));
+    }
     if (OcclusionFallback > 0.0f)
     {
         const float bothBad = (ConsistencyWeight > 0.0f) ? smoothstep(OcclusionStart, OcclusionStart + 0.18f, min(errA, errB)) : 0.0f;
