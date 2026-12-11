@@ -222,6 +222,7 @@ void TestSha256AndIniConfig() {
     CHECK(!def.lsfg4_intel_performance_flow, "IntelPerformanceFlow must default off when the INI omits it");
     CHECK(def.lsfg4_flow_capture_seconds == 0, "FlowCapture must default off when the INI omits it");
     CHECK(def.lsfg4_hud_guard == 0.0f, "HudGuard must default off (previous behaviour) when the INI omits it");
+    CHECK(def.lsfg4_occlusion_start == 0.12f, "OcclusionStart must default to the previous fixed 0.12");
 
     WritePrivateProfileStringW(L"LS2", L"Mode", L"replace", ini_file);
     WritePrivateProfileStringW(L"LS2", L"AntiAliasing", L"0.4", ini_file);
@@ -230,6 +231,7 @@ void TestSha256AndIniConfig() {
     WritePrivateProfileStringW(L"LSFG4", L"ConsistencyWeight", L"9.0", ini_file); // clamped to 4
     WritePrivateProfileStringW(L"Capture", L"MaxFrameLatency", L"2", ini_file);
     WritePrivateProfileStringW(L"LSFG4", L"HudGuard", L"3.0", ini_file); // clamped to 1
+    WritePrivateProfileStringW(L"LSFG4", L"OcclusionStart", L"0.0", ini_file); // clamped to 0.02
     const lsmod::ModConfig cfg = lsmod::LoadModConfigFromIni(ini_file);
     DeleteFileW(ini_file);
     CHECK(cfg.ls2_mode == lsmod::PipelineMode::Replace, "Mode=replace parse failed");
@@ -239,6 +241,7 @@ void TestSha256AndIniConfig() {
     CHECK(cfg.lsfg4_consistency_weight == 4.0f, "ConsistencyWeight must clamp to 4");
     CHECK(cfg.max_frame_latency == 2u, "MaxFrameLatency parse failed");
     CHECK(cfg.lsfg4_hud_guard == 1.0f, "HudGuard must clamp to 1");
+    CHECK(cfg.lsfg4_occlusion_start == 0.02f, "OcclusionStart must clamp to 0.02");
     std::puts("[PASS] TestSha256AndIniConfig");
 }
 
