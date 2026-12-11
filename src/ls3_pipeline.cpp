@@ -43,6 +43,7 @@ bool LS3Pipeline::InitializeDevice(ID3D11Device* device, const std::wstring& sha
     }
     std::lock_guard lock(mutex_);
     shader_dir_ = shader_dir;
+    compile_failed_device_ = nullptr; // an explicit init (new settings, new shaders) may try again
     if (shaders_compiled_ && device_.Get() == device) {
         return true;
     }
@@ -68,6 +69,7 @@ bool LS3Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
             LogMessage(L"WARN", L"LS3: failed compiling %S (0x%08X); LS1 runs.", e.name, hr);
             ShutdownUnlocked();
             device_ = device;
+            compile_failed_device_ = device;
             return false;
         }
     }
@@ -216,7 +218,7 @@ bool LS3Pipeline::TryInterceptDispatch(ID3D11DeviceContext* ctx, const TrackedSh
             return false;
         }
         if ((!shaders_compiled_ || device_.Get() != ctx_device.Get()) &&
-            (shader_dir_.empty() || !InitializeDeviceUnlocked(ctx_device.Get()))) {
+            (compile_failed_device_ == ctx_device.Get() || shader_dir_.empty() || !InitializeDeviceUnlocked(ctx_device.Get()))) {
             return false; // not ready: P1..P3 and the original 146 run (pure LS1 frame)
         }
         frame_preset_ = shader_info.entry->variant;

@@ -64,6 +64,9 @@ private:
     mutable std::mutex mutex_;
 
     bool shaders_compiled_ = false;
+    // Device whose shader compile failed: never retried from the per-frame path (a failed D3DCompile
+    // of the whole file every frame took the game to ~2 fps). InitializeDevice clears it.
+    ID3D11Device* compile_failed_device_ = nullptr;
     bool has_fresh_residual_ = false;
     bool frame_uses_fused_ = false;
     bool frame_aa_ran_ = false;

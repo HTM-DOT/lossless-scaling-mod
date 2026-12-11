@@ -200,6 +200,7 @@ bool LSFG4Pipeline::InitializeDevice(ID3D11Device* device, const std::wstring& s
     }
     std::lock_guard lock(mutex_);
     shader_dir_ = shader_dir;
+    compile_failed_device_ = nullptr; // an explicit init (new settings, new shaders) may try again
     if (shaders_compiled_ && device_.Get() == device) {
         return true;
     }
@@ -233,6 +234,7 @@ bool LSFG4Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
             LogMessage(L"WARN", L"LSFG4: failed compiling %S (0x%08X); LSFG 3.1 fallback.", pass.entry, hr);
             ShutdownUnlocked();
             device_ = device;
+            compile_failed_device_ = device;
             return false;
         }
     }
@@ -689,7 +691,7 @@ bool LSFG4Pipeline::TryInterceptDispatch(
         return false;
     }
     if (!shaders_compiled_ || device_.Get() != ctx_device.Get()) {
-        if (shader_dir_.empty() || !InitializeDeviceUnlocked(ctx_device.Get())) {
+        if (compile_failed_device_ == ctx_device.Get() || shader_dir_.empty() || !InitializeDeviceUnlocked(ctx_device.Get())) {
             return false; // Vanilla LSFG 3.1 runs.
         }
     }

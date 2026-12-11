@@ -26,6 +26,10 @@
 //   3. Optional occlusion fallback (off by default): where BOTH candidates are inconsistent,
 //      blend toward the nearest real frame instead of a smeared warp.
 
+// X4714 (temp registers x threads over the recommended budget) is a performance advisory, not a
+// bug; with D3DCOMPILE_WARNINGS_ARE_ERRORS it would make the whole file fail to compile.
+#pragma warning(disable : 4714)
+
 cbuffer cb : register(b0)
 {
     uint2 InputOffset;
@@ -211,29 +215,29 @@ float4 SnapFlowAtEdge(Texture2D<float4> tex, float4 f, float2 pix, float2 uv, fl
     tex.GetDimensions(fdim.x, fdim.y);
     const int2 mx = int2(fdim) - 1;
     const int2 b = clamp(int2(floor(uv * float2(fdim) - 0.5f)), int2(0, 0), mx);
-    const int2 b1 = min(b + 1, mx);
-    float4 c[4];
-    c[0] = tex.Load(int3(b, 0)) * ResolutionInvScale;
-    c[1] = tex.Load(int3(b1.x, b.y, 0)) * ResolutionInvScale;
-    c[2] = tex.Load(int3(b.x, b1.y, 0)) * ResolutionInvScale;
-    c[3] = tex.Load(int3(b1, 0)) * ResolutionInvScale;
-    float spread = 0.0f, mag = 0.0f;
+    // Spread from a running min/max (2 registers instead of keeping all four vectors live:
+    // CS_LSFG4_Synthesis is already close to the temp-register budget of a 256-thread group).
+    float4 lo = 1e30f, hi = -1e30f;
+    float mag = 0.0f;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
-        const float4 d = c[i] - c[(i + 1) & 3];
-        spread = max(spread, dot(d, d));
-        mag = max(mag, dot(c[i], c[i]));
+        const float4 c = tex.Load(int3(min(b + int2(i & 1, i >> 1), mx), 0)) * ResolutionInvScale;
+        lo = min(lo, c);
+        hi = max(hi, c);
+        mag = max(mag, dot(c, c));
     }
+    const float4 range = hi - lo;
     [branch]
-    if (spread < max(1.0f, 0.0625f * mag)) return f; // no motion edge here: keep the cheap path
+    if (dot(range, range) < max(1.0f, 0.0625f * mag)) return f; // no motion edge here: keep the cheap path
     float best = EndpointErr(pix, f, dim, ts, its);
     float4 bestF = f;
     [unroll]
     for (int j = 0; j < 4; ++j)
     {
-        const float e = EndpointErr(pix, c[j], dim, ts, its);
-        if (e + 0.01f < best) { best = e; bestF = c[j]; } // clear wins only, so the choice does not flicker
+        const float4 c = tex.Load(int3(min(b + int2(j & 1, j >> 1), mx), 0)) * ResolutionInvScale;
+        const float e = EndpointErr(pix, c, dim, ts, its);
+        if (e + 0.01f < best) { best = e; bestF = c; } // clear wins only, so the choice does not flicker
     }
     return lerp(f, bestF, saturate(EdgeSnap));
 }

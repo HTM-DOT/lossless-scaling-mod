@@ -98,6 +98,9 @@ private:
     mutable std::mutex mutex_;
 
     bool shaders_compiled_ = false;
+    // Device whose shader compile failed: never retried from the per-frame path (a failed D3DCompile
+    // of the whole file every frame took the game to ~2 fps). InitializeDevice clears it.
+    ID3D11Device* compile_failed_device_ = nullptr;
     bool params_dirty_ = true;
     bool params_pre_smoothed_ = false;
     bool luma_pyramid_replace_ = false; // CS_LSFG4_LumaPyramid only off Intel

@@ -28,6 +28,7 @@ bool LS2Pipeline::InitializeDevice(ID3D11Device* device, const std::wstring& sha
     }
     std::lock_guard lock(mutex_);
     shader_dir_ = shader_dir;
+    compile_failed_device_ = nullptr; // an explicit init (new settings, new shaders) may try again
     if (shaders_compiled_ && device_.Get() == device) {
         return true;
     }
@@ -57,6 +58,7 @@ bool LS2Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
             LogMessage(L"WARN", L"LS2: failed compiling %S (0x%08X); LS1 fallback.", e.name, hr);
             ShutdownUnlocked();
             device_ = device;
+            compile_failed_device_ = device;
             return false;
         }
     }
@@ -372,7 +374,7 @@ bool LS2Pipeline::TryInterceptDispatch(
         return false;
     }
     if (!shaders_compiled_ || device_.Get() != ctx_device.Get()) {
-        if (shader_dir_.empty() || !InitializeDeviceUnlocked(ctx_device.Get())) {
+        if (compile_failed_device_ == ctx_device.Get() || shader_dir_.empty() || !InitializeDeviceUnlocked(ctx_device.Get())) {
             return false; // Vanilla LS1 runs.
         }
     }
