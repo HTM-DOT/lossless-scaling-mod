@@ -166,7 +166,7 @@ extern "C" void LsModPreApplySettings(const uint64_t* regs, uint64_t* entry_rsp)
     a.gpu_id = i32(entry_rsp[26]);
     lsmod::ModHooks& hooks = lsmod::ModHooks::Instance();
     hooks.OnApplySettings(a);
-    if ((!hooks.Ls2Active() && !hooks.Lsfg4Active()) || a.gpu_id < 0) {
+    if ((!hooks.Ls2Active() && !hooks.Ls3Active() && !hooks.Lsfg4Active()) || a.gpu_id < 0) {
         return;
     }
     bool intel = false;
@@ -302,6 +302,11 @@ LSMOD_EXPORT BOOL WINAPI LsModInitialize(HMODULE target_lossless_dll) {
 // API version 2: LS2 / LSFG 4 exposed as separate UI options; 3: + LSFG 5 (variant bit 4).
 LSMOD_EXPORT int __cdecl LsModGetApiVersion() {
     return 3;
+}
+
+// Additive export (older DLLs lack it; the UI hook then assumes LS2 + LSFG 4 [+ LSFG 5 on API v3]).
+LSMOD_EXPORT uint32_t __cdecl LsModGetCapabilities() {
+    return lsmod::kCapLs2 | lsmod::kCapLsfg4 | lsmod::kCapLsfg5 | lsmod::kCapLs3;
 }
 
 LSMOD_EXPORT void __cdecl LsModRegisterVariantResolver(lsmod::VariantResolverFn fn) {

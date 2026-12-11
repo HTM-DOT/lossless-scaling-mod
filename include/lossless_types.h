@@ -213,6 +213,17 @@ struct ModConfig {
     uint32_t ls2_upscale_mode = 1; // 0 = LS1 bilinear base, 1 = edge-adaptive
     float ls2_color_edges = 0.0f;  // 1: luma-flat colour edges (red next to a blue of the same brightness) are treated as edges
 
+    // [LS3] (spec 7.2). Block 1 reads Mode, Tier and DetailStrength; the temporal/chroma keys and
+    // WeightsFile are parsed and logged now and used from Blocks 2-3 on.
+    PipelineMode ls3_mode = PipelineMode::Option;
+    uint32_t ls3_tier = 0; // 0 auto, 1 eco, 2 ultra
+    bool ls3_expose_tier_entries = false;
+    float ls3_detail_strength = 1.0f;
+    float ls3_temporal_strength = 0.85f;
+    float ls3_anti_pump_strength = 0.45f;
+    float ls3_chroma_clarity = 0.06f;
+    std::wstring ls3_weights_file;
+
     float lsfg4_consistency_weight = 1.0f;
     float lsfg4_scene_cut_threshold = 0.30f;
     float lsfg4_occlusion_fallback = 0.0f;
@@ -235,6 +246,7 @@ struct ModConfig {
     std::wstring shader_directory;
 
     bool Ls2Possible() const { return ls2_mode != PipelineMode::Off; }
+    bool Ls3Possible() const { return ls3_mode != PipelineMode::Off; }
     bool Lsfg4Possible() const { return lsfg4_mode != PipelineMode::Off || lsfg5_mode != PipelineMode::Off; }
 };
 

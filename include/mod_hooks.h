@@ -16,6 +16,7 @@
 namespace lsmod {
 
 class LS2Pipeline;
+class LS3Pipeline;
 class LSFG4Pipeline;
 class CaptureOptimizer;
 
@@ -27,6 +28,14 @@ inline constexpr int kFrameGenLSFG3 = 1;
 inline constexpr int kVariantBitLs2 = 1;
 inline constexpr int kVariantBitLsfg4 = 2;
 inline constexpr int kVariantBitLsfg5 = 4;
+inline constexpr int kVariantBitLs3 = 16;         // LS3 upscaler; wins over LS2 when both are set
+inline constexpr int kVariantBitLs3ForceEco = 32; // reserved for ExposeTierEntries "LS3 (Eco)"
+
+// Bits returned by LsModGetCapabilities(): which variants this DLL can run.
+inline constexpr uint32_t kCapLs2 = 1u;
+inline constexpr uint32_t kCapLsfg4 = 2u;
+inline constexpr uint32_t kCapLsfg5 = 4u;
+inline constexpr uint32_t kCapLs3 = 8u;
 
 // cdecl callback registered by the managed startup hook (LS2LSFG4.UiHook.dll).
 // Returns kVariantBit* flags for the profile currently being applied, or -1 if unknown.
@@ -69,6 +78,7 @@ public:
 
     const ModConfig& Config() const { return config_; }
     LS2Pipeline* LS2() const { return ls2_.get(); }
+    LS3Pipeline* LS3() const { return ls3_.get(); }
     LSFG4Pipeline* LSFG4() const { return lsfg4_.get(); }
     CaptureOptimizer* Capture() const { return capture_.get(); }
 
@@ -79,15 +89,26 @@ public:
     void SetVariantResolver(VariantResolverFn fn) { resolver_.store(fn, std::memory_order_release); }
     bool HasVariantResolver() const { return resolver_.load(std::memory_order_acquire) != nullptr; }
     bool Ls2Active() const { return ls2_active_.load(std::memory_order_acquire); }
+    // True while LS3 replaces LS1 (LS2 is then always off).
+    bool Ls3Active() const { return ls3_active_.load(std::memory_order_acquire); }
+    // LS1 dispatches (141..161) go to LS3 alone, never on to LS2.
+    bool RoutesToLs3(ShaderRole role) const {
+        return Ls3Active() && (role == ShaderRole::LS1_Balanced_P1 || role == ShaderRole::LS1_Balanced_P2 ||
+                               role == ShaderRole::LS1_Balanced_P3 || role == ShaderRole::LS1_Perf_P1 ||
+                               role == ShaderRole::LS1_Shared_Reconstruct);
+    }
+    // LS1 Balanced CNN rewrite (shader_rewriter.cpp) only serves LS2; LS3 skips those passes.
+    bool RewritesLs1Shaders() const { return Ls2Active() && !Ls3Active(); }
     // True while the LSFG 4 pipeline replaces LSFG 3.1, as LSFG 4 or as LSFG 5 (Lsfg5Active()).
     bool Lsfg4Active() const { return lsfg4_active_.load(std::memory_order_acquire); }
     bool Lsfg5Active() const { return lsfg5_active_.load(std::memory_order_acquire); }
     int ActiveVariantBits() const {
-        return (Ls2Active() ? kVariantBitLs2 : 0) |
+        return (Ls3Active() ? kVariantBitLs3 : (Ls2Active() ? kVariantBitLs2 : 0)) |
                (Lsfg5Active() ? kVariantBitLsfg5 : (Lsfg4Active() ? kVariantBitLsfg4 : 0));
     }
     // Test hook: force the active variants without going through ApplySettings.
-    void ForceVariantsForTesting(bool ls2, bool lsfg4, bool lsfg5 = false);
+    // LS3 wins over LS2 when both are true.
+    void ForceVariantsForTesting(bool ls2, bool lsfg4, bool lsfg5 = false, bool ls3 = false);
 
     // Re-applies context/device vtable hooks if the D3D11 runtime restored the originals
     // (it rebuilds the immediate-context table after a blocking Map(READ)). Cheap; called
@@ -198,6 +219,7 @@ private:
 
     std::atomic<VariantResolverFn> resolver_{nullptr};
     std::atomic<bool> ls2_active_{false};
+    std::atomic<bool> ls3_active_{false};
     std::atomic<bool> lsfg4_active_{false};
     std::atomic<bool> lsfg5_active_{false};
     std::atomic<ID3D11Device*> current_device_{nullptr};
@@ -219,6 +241,7 @@ private:
     std::atomic<uint64_t> shader_rewrite_count_{0};
 
     std::unique_ptr<LS2Pipeline> ls2_;
+    std::unique_ptr<LS3Pipeline> ls3_;
     std::unique_ptr<LSFG4Pipeline> lsfg4_;
     std::unique_ptr<CaptureOptimizer> capture_;
 };

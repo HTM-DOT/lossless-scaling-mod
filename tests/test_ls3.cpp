@@ -3,6 +3,7 @@
 // returns false the test issues the original Dispatch itself.
 #include "lossless_types.h"
 #include "ls3_pipeline.h"
+#include "mod_hooks.h"
 
 #include <algorithm>
 #include <cmath>
@@ -769,6 +770,137 @@ void TestLs3QualityVsGroundTruth(Env& env) {
     std::puts("[PASS] TestLs3QualityVsGroundTruth");
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Block 1 wiring: [LS3] INI, capability bits, variant precedence and dispatch routing.
+// These need neither WARP nor Lossless_ori.dll, so they always run (never [SKIP]).
+// ---------------------------------------------------------------------------------------------
+std::wstring WriteTempIni(const wchar_t* name, const char* text) {
+    wchar_t tmp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring path = std::wstring(tmp) + name;
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (f) {
+        std::fputs(text, f);
+        std::fclose(f);
+    }
+    return path;
+}
+
+bool Near(float a, float b) { return std::fabs(a - b) < 1e-5f; }
+
+void TestLs3IniAndCapabilities() {
+    using namespace lsmod;
+    CHECK(kVariantBitLs2 == 1 && kVariantBitLsfg4 == 2 && kVariantBitLsfg5 == 4, "existing variant bits unchanged");
+    CHECK(kVariantBitLs3 == 16 && kVariantBitLs3ForceEco == 32, "LS3 variant bits");
+    CHECK(kCapLs2 == 1u && kCapLsfg4 == 2u && kCapLsfg5 == 4u && kCapLs3 == 8u, "capability bits");
+    CHECK((kCapLs2 | kCapLsfg4 | kCapLsfg5 | kCapLs3) == 15u, "full capability mask");
+
+    // Defaults (spec 7.2) when [LS3] is absent.
+    const ModConfig def = LoadModConfigFromIni(WriteTempIni(L"lsmod_ls3_none.ini", "[LS2]\r\nMode=option\r\n"));
+    CHECK(def.ls3_mode == PipelineMode::Option && def.ls3_tier == 0u && !def.ls3_expose_tier_entries, "LS3 defaults");
+    CHECK(Near(def.ls3_detail_strength, 1.0f) && Near(def.ls3_temporal_strength, 0.85f) &&
+              Near(def.ls3_anti_pump_strength, 0.45f) && Near(def.ls3_chroma_clarity, 0.06f) && def.ls3_weights_file.empty(),
+          "LS3 float defaults");
+    CHECK(def.Ls3Possible(), "LS3 possible by default");
+
+    const ModConfig cfg = LoadModConfigFromIni(WriteTempIni(
+        L"lsmod_ls3_in.ini",
+        "[LS3]\r\nMode=option\r\nTier=eco\r\nExposeTierEntries=1\r\nDetailStrength=1.5\r\nTemporalStrength=0.85\r\n"
+        "AntiPumpStrength=0.45\r\nChromaClarity=0.06\r\nWeightsFile=custom.ls3w\r\n"));
+    CHECK(cfg.ls3_mode == PipelineMode::Option && cfg.ls3_tier == 1u && cfg.ls3_expose_tier_entries, "LS3 parsed mode/tier");
+    CHECK(Near(cfg.ls3_detail_strength, 1.5f) && Near(cfg.ls3_temporal_strength, 0.85f) &&
+              Near(cfg.ls3_anti_pump_strength, 0.45f) && Near(cfg.ls3_chroma_clarity, 0.06f),
+          "LS3 parsed floats");
+    CHECK(cfg.ls3_weights_file == L"custom.ls3w", "LS3 WeightsFile");
+
+    const ModConfig clamp = LoadModConfigFromIni(WriteTempIni(
+        L"lsmod_ls3_clamp.ini",
+        "[LS3]\r\nMode=off\r\nTier=ultra\r\nDetailStrength=5\r\nTemporalStrength=-1\r\nAntiPumpStrength=3\r\n"
+        "ChromaClarity=0.9\r\n"));
+    CHECK(clamp.ls3_mode == PipelineMode::Off && !clamp.Ls3Possible(), "LS3 Mode=off");
+    CHECK(clamp.ls3_tier == 2u, "Tier=ultra");
+    CHECK(Near(clamp.ls3_detail_strength, 2.0f) && Near(clamp.ls3_temporal_strength, 0.0f) &&
+              Near(clamp.ls3_anti_pump_strength, 1.0f) && Near(clamp.ls3_chroma_clarity, 0.25f),
+          "LS3 clamping");
+    const ModConfig bogus = LoadModConfigFromIni(WriteTempIni(L"lsmod_ls3_bogus.ini", "[LS3]\r\nTier=fast\r\n"));
+    CHECK(bogus.ls3_tier == 0u, "unknown Tier falls back to auto");
+    std::puts("[PASS] TestLs3IniAndCapabilities");
+}
+
+int g_resolver_bits = -1;
+int __cdecl TestResolver() { return g_resolver_bits; }
+
+void TestLs3VariantBitOrthogonality() {
+    using namespace lsmod;
+    ModHooks& hooks = ModHooks::Instance();
+    hooks.SetVariantResolver(&TestResolver);
+    struct Case { int bits; bool ls3, ls2, lsfg4, lsfg5; };
+    const Case cases[] = {
+        {16, true, false, false, false},
+        {16 | 4, true, false, true, true},
+        {16 | 1, true, false, false, false},
+        {16 | 1 | 2, true, false, true, false},
+        {1 | 2, false, true, true, false},
+        {1, false, true, false, false},
+        {0, false, false, false, false},
+        {-1, false, false, false, false},
+    };
+    for (const Case& c : cases) {
+        g_resolver_bits = c.bits;
+        hooks.OnApplySettings(kScalingTypeLS1, kFrameGenLSFG3);
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "bits=%d", c.bits);
+        CHECK(hooks.Ls3Active() == c.ls3, msg);
+        CHECK(hooks.Ls2Active() == c.ls2, msg);
+        CHECK(hooks.Lsfg4Active() == c.lsfg4, msg);
+        CHECK(hooks.Lsfg5Active() == c.lsfg5, msg);
+        CHECK(!(hooks.Ls3Active() && hooks.Ls2Active()), "LS3 and LS2 never both active");
+        const int out = hooks.ActiveVariantBits();
+        CHECK((out & (kVariantBitLs3 | kVariantBitLs2)) != (kVariantBitLs3 | kVariantBitLs2), "one upscaler bit reported");
+    }
+    // LS3 rides on the LS1 engine path: another scaling type (FSR, NIS...) never runs it.
+    g_resolver_bits = 16 | 2;
+    hooks.OnApplySettings(kScalingTypeLS1 + 1, kFrameGenLSFG3);
+    CHECK(!hooks.Ls3Active() && hooks.Lsfg4Active(), "LS3 needs ScalingType LS1; frame gen bits independent");
+    // Frame gen off (not LSFG 3.1): LS3 still applies.
+    g_resolver_bits = 16 | 2;
+    hooks.OnApplySettings(kScalingTypeLS1, 0);
+    CHECK(hooks.Ls3Active() && !hooks.Lsfg4Active(), "LS3 independent of frame gen type");
+    hooks.SetVariantResolver(nullptr);
+    hooks.ForceVariantsForTesting(false, false);
+    std::puts("[PASS] TestLs3VariantBitOrthogonality");
+}
+
+void TestLs3RoutingSkipsLs2() {
+    using namespace lsmod;
+    ModHooks& hooks = ModHooks::Instance();
+    hooks.ForceVariantsForTesting(false, false, false, true);
+    CHECK(hooks.Ls3Active() && !hooks.Ls2Active(), "forced LS3");
+    CHECK(hooks.ActiveVariantBits() == kVariantBitLs3, "ActiveVariantBits reports bit 16, not bit 1");
+    for (ShaderRole r : {ShaderRole::LS1_Balanced_P1, ShaderRole::LS1_Balanced_P2, ShaderRole::LS1_Balanced_P3,
+                         ShaderRole::LS1_Perf_P1, ShaderRole::LS1_Shared_Reconstruct}) {
+        CHECK(hooks.RoutesToLs3(r), "LS1 dispatches go to LS3 only");
+        CHECK(!hooks.RewritesLs1Shaders(), "no LS1 CNN rewrite under LS3");
+    }
+    CHECK(!hooks.RoutesToLs3(ShaderRole::LSFG3_Shared_WarpSynth), "frame gen dispatches never go to LS3");
+
+    hooks.ForceVariantsForTesting(true, false, false, true);
+    CHECK(hooks.Ls3Active() && !hooks.Ls2Active(), "LS3 wins when both are forced");
+    CHECK(hooks.ActiveVariantBits() == kVariantBitLs3, "still only bit 16");
+
+    hooks.ForceVariantsForTesting(true, true, true);
+    CHECK(!hooks.Ls3Active() && hooks.Ls2Active(), "3-arg overload keeps LS3 off");
+    CHECK(!hooks.RoutesToLs3(ShaderRole::LS1_Balanced_P1) && hooks.RewritesLs1Shaders(), "LS2 path unchanged");
+    CHECK(hooks.ActiveVariantBits() == (kVariantBitLs2 | kVariantBitLsfg5), "LS2 + LSFG 5 bits");
+    hooks.ForceVariantsForTesting(false, false);
+
+    ModConfig off;
+    off.ls3_mode = PipelineMode::Off;
+    CHECK(!off.Ls3Possible(), "Ls3Possible false when Mode=off");
+    std::puts("[PASS] TestLs3RoutingSkipsLs2");
+}
+
 } // namespace
 
 int main() {
@@ -779,6 +911,10 @@ int main() {
         CreateDirectoryW(dir.c_str(), nullptr);
         SetEnvironmentVariableW(L"LS2LSFG4_DATA_DIR", dir.c_str());
     }
+    TestLs3IniAndCapabilities();
+    TestLs3VariantBitOrthogonality();
+    TestLs3RoutingSkipsLs2();
+
     Env env;
     const D3D_FEATURE_LEVEL req[] = {D3D_FEATURE_LEVEL_11_0};
     CHECK(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, req, 1, D3D11_SDK_VERSION,

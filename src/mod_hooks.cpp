@@ -4,6 +4,7 @@
 #include "capture_opt.h"
 #include "telemetry.h"
 #include "ls2_pipeline.h"
+#include "ls3_pipeline.h"
 #include "lsfg4_pipeline.h"
 
 #include <d3dcompiler.h>
@@ -475,6 +476,23 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     }
     cfg.force_min16f_nvidia = GetPrivateProfileIntW(L"LS2", L"ForceMin16FloatNvidia", 1, ini) != 0;
 
+    cfg.ls3_mode = ReadPipelineMode(ini, L"LS3");
+    {
+        wchar_t tier[32]{};
+        GetPrivateProfileStringW(L"LS3", L"Tier", L"auto", tier, 32, ini);
+        cfg.ls3_tier = _wcsicmp(tier, L"eco") == 0 ? 1u : (_wcsicmp(tier, L"ultra") == 0 ? 2u : 0u);
+    }
+    cfg.ls3_expose_tier_entries = GetPrivateProfileIntW(L"LS3", L"ExposeTierEntries", 0, ini) != 0;
+    cfg.ls3_detail_strength = std::clamp(ReadIniFloat(ini, L"LS3", L"DetailStrength", cfg.ls3_detail_strength), 0.0f, 2.0f);
+    cfg.ls3_temporal_strength = std::clamp(ReadIniFloat(ini, L"LS3", L"TemporalStrength", cfg.ls3_temporal_strength), 0.0f, 1.0f);
+    cfg.ls3_anti_pump_strength = std::clamp(ReadIniFloat(ini, L"LS3", L"AntiPumpStrength", cfg.ls3_anti_pump_strength), 0.0f, 1.0f);
+    cfg.ls3_chroma_clarity = std::clamp(ReadIniFloat(ini, L"LS3", L"ChromaClarity", cfg.ls3_chroma_clarity), 0.0f, 0.25f);
+    {
+        wchar_t wf[MAX_PATH]{};
+        GetPrivateProfileStringW(L"LS3", L"WeightsFile", L"", wf, MAX_PATH, ini);
+        cfg.ls3_weights_file = wf;
+    }
+
     cfg.lsfg4_mode = ReadPipelineMode(ini, L"LSFG4");
     cfg.lsfg5_mode = ReadPipelineMode(ini, L"LSFG5");
     cfg.lsfg4_consistency_weight = std::clamp(ReadIniFloat(ini, L"LSFG4", L"ConsistencyWeight", cfg.lsfg4_consistency_weight), 0.0f, 4.0f);
@@ -831,8 +849,19 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
                static_cast<int>(config_.lsfg4_mode), config_.lsfg4_consistency_weight, config_.lsfg4_occlusion_fallback,
                config_.lsfg4_occlusion_start, config_.lsfg4_ghost_free, config_.lsfg4_edge_snap, config_.lsfg4_hud_guard, config_.lsfg4_flow_smoothing,
                config_.lsfg4_temporal_prior, config_.ls2_sharpness, config_.ls2_color_edges, config_.shader_directory.c_str());
+    LogMessage(L"INFO", L"config: LS3 mode=%d Tier=%u DetailStrength=%.2f TemporalStrength=%.2f AntiPumpStrength=%.2f "
+                        L"ChromaClarity=%.2f ExposeTierEntries=%d WeightsFile=%ls",
+               static_cast<int>(config_.ls3_mode), config_.ls3_tier, config_.ls3_detail_strength,
+               config_.ls3_temporal_strength, config_.ls3_anti_pump_strength, config_.ls3_chroma_clarity,
+               config_.ls3_expose_tier_entries ? 1 : 0, config_.ls3_weights_file.c_str());
     Telemetry::Instance().Configure(config_.telemetry_enabled, ModDataDirectory());
     ls2_ = std::make_unique<LS2Pipeline>(config_);
+    {
+        Ls3Config ls3_cfg;
+        ls3_cfg.detail_strength = config_.ls3_detail_strength;
+        ls3_cfg.tier = config_.ls3_tier;
+        ls3_ = std::make_unique<LS3Pipeline>(ls3_cfg);
+    }
     lsfg4_ = std::make_unique<LSFG4Pipeline>(config_);
     capture_ = std::make_unique<CaptureOptimizer>(config_);
     initialized_ = true;
@@ -841,9 +870,10 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
     ls2_active_.store(config_.ls2_mode == PipelineMode::Replace, std::memory_order_release);
     ForceVariantsForTesting(config_.ls2_mode == PipelineMode::Replace,
                             config_.lsfg4_mode == PipelineMode::Replace || config_.lsfg5_mode == PipelineMode::Replace,
-                            config_.lsfg5_mode == PipelineMode::Replace);
+                            config_.lsfg5_mode == PipelineMode::Replace, config_.ls3_mode == PipelineMode::Replace);
 
-    LogMessage(L"INFO", L"Initialized mod (LS2 mode=%d, LSFG4 mode=%d, LSFG5 mode=%d, CaptureOpt=%d, Waitable=%d, Shaders=%ls)",
+    LogMessage(L"INFO", L"Initialized mod (LS3 mode=%d, LS2 mode=%d, LSFG4 mode=%d, LSFG5 mode=%d, CaptureOpt=%d, Waitable=%d, Shaders=%ls)",
+               static_cast<int>(config_.ls3_mode),
                static_cast<int>(config_.ls2_mode),
                static_cast<int>(config_.lsfg4_mode),
                static_cast<int>(config_.lsfg5_mode),
@@ -859,6 +889,9 @@ void ModHooks::Shutdown() {
     }
     if (ls2_) {
         ls2_->Shutdown();
+    }
+    if (ls3_) {
+        ls3_->Shutdown();
     }
     if (lsfg4_) {
         lsfg4_->Shutdown();
@@ -897,6 +930,16 @@ void ModHooks::OnApplySettings(int scaling_type, int frame_generation_type) {
         ls2 = (scaling_type == kScalingTypeLS1) && bits >= 0 && (bits & kVariantBitLs2) != 0;
         break;
     }
+    // LS3 also runs on the LS1 engine path; it wins over LS2 (LS3 > LS2 > LS1).
+    bool ls3 = false;
+    switch (config_.ls3_mode) {
+    case PipelineMode::Replace: ls3 = true; break;
+    case PipelineMode::Off: ls3 = false; break;
+    case PipelineMode::Option:
+        ls3 = (scaling_type == kScalingTypeLS1) && bits >= 0 && (bits & kVariantBitLs3) != 0;
+        break;
+    }
+    ls2 = ls2 && !ls3;
     auto variant = [&](PipelineMode mode, int bit) {
         switch (mode) {
         case PipelineMode::Replace: return true;
@@ -907,13 +950,14 @@ void ModHooks::OnApplySettings(int scaling_type, int frame_generation_type) {
     };
     const bool lsfg5 = variant(config_.lsfg5_mode, kVariantBitLsfg5);
     lsfg4 = lsfg5 || variant(config_.lsfg4_mode, kVariantBitLsfg4);
-    ForceVariantsForTesting(ls2, lsfg4, lsfg5);
-    LogMessage(L"INFO", L"ApplySettings(scalingType=%d, frameGen=%d, uiBits=%d) -> LS2=%d LSFG4=%d LSFG5=%d",
-               scaling_type, frame_generation_type, bits, ls2 ? 1 : 0, (lsfg4 && !lsfg5) ? 1 : 0, lsfg5 ? 1 : 0);
+    ForceVariantsForTesting(ls2, lsfg4, lsfg5, ls3);
+    LogMessage(L"INFO", L"ApplySettings(scalingType=%d, frameGen=%d, uiBits=%d) -> LS3=%d LS2=%d LSFG4=%d LSFG5=%d",
+               scaling_type, frame_generation_type, bits, ls3 ? 1 : 0, ls2 ? 1 : 0, (lsfg4 && !lsfg5) ? 1 : 0, lsfg5 ? 1 : 0);
 }
 
-void ModHooks::ForceVariantsForTesting(bool ls2, bool lsfg4, bool lsfg5) {
-    ls2_active_.store(ls2, std::memory_order_release);
+void ModHooks::ForceVariantsForTesting(bool ls2, bool lsfg4, bool lsfg5, bool ls3) {
+    ls3_active_.store(ls3, std::memory_order_release);
+    ls2_active_.store(ls2 && !ls3, std::memory_order_release);
     lsfg5_active_.store(lsfg5, std::memory_order_release);
     lsfg4_active_.store(lsfg4 || lsfg5, std::memory_order_release);
     if (lsfg4_) lsfg4_->SetLsfg5(lsfg5);
@@ -924,11 +968,12 @@ void ModHooks::OnApplySettings(const ApplySettingsArgs& a) {
     wchar_t line[512];
     _snwprintf_s(line, _TRUNCATE,
                  L"settings: scaling=%d subtype=%d sharp=%d scale=%.2f | framegen=%d size=%d mode=%d mult=%.2f target=%.1f "
-                 L"flowscale=%d | sync=%d maxlatency=%d capture=%d queue=%d gpu=%d clipcursor=%d | LS2=%d LSFG4=%d LSFG5=%d",
+                 L"flowscale=%d | sync=%d maxlatency=%d capture=%d queue=%d gpu=%d clipcursor=%d | LS3=%d LS2=%d LSFG4=%d LSFG5=%d",
                  a.scaling_type, a.scaling_subtype, a.sharpness, a.scale_factor, a.frame_generation_type,
                  a.frame_generation_size, a.frame_generation_mode, a.frame_generation_multiplier, a.frame_generation_target,
                  a.flow_scale, a.sync_mode, a.max_frame_latency, a.capture_api, a.queue_target, a.gpu_id,
-                 a.clip_cursor ? 1 : 0, Ls2Active() ? 1 : 0, (Lsfg4Active() && !Lsfg5Active()) ? 1 : 0, Lsfg5Active() ? 1 : 0);
+                 a.clip_cursor ? 1 : 0, Ls3Active() ? 1 : 0, Ls2Active() ? 1 : 0, (Lsfg4Active() && !Lsfg5Active()) ? 1 : 0,
+                 Lsfg5Active() ? 1 : 0);
     LogMessage(L"INFO", L"%ls", line);
     char utf8[512]{};
     WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
@@ -1086,6 +1131,10 @@ bool ModHooks::AttachToDevice(ID3D11Device* device, ID3D11DeviceContext* context
     if (config_.Ls2Possible() && ls2_) {
         ScopedFlag guard(t_in_internal_d3d);
         ls2_->InitializeDevice(device, config_.shader_directory);
+    }
+    if (config_.Ls3Possible() && ls3_) {
+        ScopedFlag guard(t_in_internal_d3d);
+        ls3_->InitializeDevice(device, config_.shader_directory);
     }
     if (config_.Lsfg4Possible() && lsfg4_) {
         ScopedFlag guard(t_in_internal_d3d);
@@ -1365,7 +1414,7 @@ HRESULT STDMETHODCALLTYPE ModHooks::Hooked_CreateComputeShader(
     HRESULT hr = E_FAIL;
     bool rewritten = false;
     ModHooks& hooks = ModHooks::Instance();
-    if (entry && !pClassLinkage && hooks.Ls2Active() &&
+    if (entry && !pClassLinkage && hooks.RewritesLs1Shaders() &&
         (entry->role == ShaderRole::LS1_Balanced_P1 || entry->role == ShaderRole::LS1_Balanced_P2 ||
          entry->role == ShaderRole::LS1_Balanced_P3)) {
         const uint32_t vendor = DeviceVendorId(self);
@@ -1523,10 +1572,17 @@ void STDMETHODCALLTYPE ModHooks::Hooked_Dispatch(
             ScopedFlag guard(t_in_internal_d3d);
             TrackedShader ts{};
             ts.entry = entry;
-            if ((hooks.ls2_ && hooks.Ls2Active() &&
-                 hooks.ls2_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) ||
-                (hooks.lsfg4_ && hooks.Lsfg4Active() &&
-                 hooks.lsfg4_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))) {
+            // LS3 owns every LS1 dispatch while active: if it declines (not ready), vanilla LS1 runs,
+            // never LS2.
+            const bool handled =
+                hooks.RoutesToLs3(entry->role)
+                    ? (hooks.ls3_ &&
+                       hooks.ls3_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
+                    : ((hooks.ls2_ && hooks.Ls2Active() &&
+                        hooks.ls2_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) ||
+                       (hooks.lsfg4_ && hooks.Lsfg4Active() &&
+                        hooks.lsfg4_->TryInterceptDispatch(self, ts, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)));
+            if (handled) {
                 if (slot) {
                     slot->intercepted.fetch_add(1, std::memory_order_relaxed);
                 }
