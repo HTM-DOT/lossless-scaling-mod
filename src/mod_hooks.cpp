@@ -1225,14 +1225,24 @@ HRESULT CompileCachedHlslBlob(const std::vector<uint8_t>& source, const char* so
     }
 
     Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
-    const HRESULT hr = D3DCompile(source.data(), source.size(), source_name, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                  entry_point, "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
+    HRESULT hr = D3DCompile(source.data(), source.size(), source_name, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                            entry_point, "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
     if (FAILED(hr)) {
         if (errors && errors->GetBufferPointer()) {
             LogMessage(L"ERR", L"HLSL compile failed (%S): %S", entry_point,
                        static_cast<const char*>(errors->GetBufferPointer()));
         }
-        return hr;
+        // A compiler warning must not switch the whole mod off for the user: retry once without
+        // WARNINGS_ARE_ERRORS (real errors still fail) and keep the warning in mod.log.
+        code.Reset();
+        errors.Reset();
+        hr = D3DCompile(source.data(), source.size(), source_name, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                        entry_point, "cs_5_0", flags & ~D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, code.GetAddressOf(),
+                        errors.GetAddressOf());
+        if (FAILED(hr)) {
+            return hr;
+        }
+        LogMessage(L"WARN", L"HLSL %S compiled only with warnings allowed; it runs, see the error above.", entry_point);
     }
     const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
     out_blob.assign(bytes, bytes + code->GetBufferSize());
@@ -1270,14 +1280,21 @@ HRESULT ModHooks::CompileComputeShaderFromFile(
         // Uncacheable request (or unreadable file): plain compile.
         const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
         Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
-        const HRESULT hr = D3DCompileFromFile(file_path, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry_point,
-                                              "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
+        HRESULT hr = D3DCompileFromFile(file_path, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry_point,
+                                        "cs_5_0", flags, 0, code.GetAddressOf(), errors.GetAddressOf());
         if (FAILED(hr)) {
             if (errors && errors->GetBufferPointer()) {
                 LogMessage(L"ERR", L"HLSL compile failed (%S): %S", entry_point,
                            static_cast<const char*>(errors->GetBufferPointer()));
             }
-            return hr;
+            code.Reset();
+            errors.Reset();
+            hr = D3DCompileFromFile(file_path, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry_point, "cs_5_0",
+                                    flags & ~D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, code.GetAddressOf(), errors.GetAddressOf());
+            if (FAILED(hr)) {
+                return hr;
+            }
+            LogMessage(L"WARN", L"HLSL %S compiled only with warnings allowed; it runs, see the error above.", entry_point);
         }
         return create(code->GetBufferPointer(), code->GetBufferSize());
     }
