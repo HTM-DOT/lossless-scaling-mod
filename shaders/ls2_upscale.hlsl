@@ -30,7 +30,8 @@ cbuffer LS2ParamsCB : register(b1)
     float DetailStrength;
     float HdrPeakScale;
     float UpscaleMode;
-    float2 _Pad;
+    float ColorEdges;   // 0..1: edges between colours of the same brightness also get AA and the edge kernel
+    float _Pad;
 };
 
 SamplerState LinearSampler : register(s0);
@@ -46,9 +47,18 @@ Texture2D<float4> AaInputTex : register(t0);
 RWTexture2D<float4> AaOutputTex : register(u0);
 
 static const float kEdgeSearchSteps[8] = {1.0f, 1.0f, 1.0f, 1.5f, 2.0f, 2.0f, 4.0f, 8.0f};
-groupshared float s_aaLuma[18][18];
+groupshared float3 s_aaCol[18][18];
 
-float AaLumaAt(float2 uv) { return LumaOf(AaInputTex.SampleLevel(LinearSampler, uv, 0.0f).rgb); }
+// The edge search reads one scalar per texel: luma, or for an edge between two colours of the same
+// brightness ([LS2] ColorEdges) the colour channel that changes most across it.
+float AaKeyAt(float2 uv, float3 axis) { return dot(AaInputTex.SampleLevel(LinearSampler, uv, 0.0f).rgb, axis); }
+
+// Picks the channel (as a unit axis) with the largest range in cr.
+float3 MaxChannelAxis(float3 cr)
+{
+    return (cr.r >= cr.g && cr.r >= cr.b) ? float3(1.0f, 0.0f, 0.0f)
+                                         : ((cr.g >= cr.b) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f));
+}
 
 [numthreads(16, 16, 1)]
 void CS_LS2_EdgeAA(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
@@ -62,10 +72,9 @@ void CS_LS2_EdgeAA(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 
     // Each thread loads its own pixel once (avoids double-loading cM and integer division).
     const float4 cM = AaInputTex.Load(int3(min(p, maxC), 0));
-    const float lM = LumaOf(cM.rgb);
     const int tx = (int)gtid.x + 1;
     const int ty = (int)gtid.y + 1;
-    s_aaLuma[ty][tx] = lM;
+    s_aaCol[ty][tx] = cM.rgb;
 
     if (gidx < 68u)
     {
@@ -75,31 +84,50 @@ void CS_LS2_EdgeAA(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
         else if (gidx < 52u) { lx = 0;                ly = (int)(gidx - 35u); }
         else                 { lx = 17;               ly = (int)(gidx - 51u); }
         const int2 coord = clamp(base + int2(lx - 1, ly - 1), int2(0, 0), maxC);
-        s_aaLuma[ly][lx] = LumaOf(AaInputTex.Load(int3(coord, 0)).rgb);
+        s_aaCol[ly][lx] = AaInputTex.Load(int3(coord, 0)).rgb;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (tid.x >= dim.x || tid.y >= dim.y)
         return;
 
-    const float lN = s_aaLuma[ty - 1][tx];
-    const float lS = s_aaLuma[ty + 1][tx];
-    const float lW = s_aaLuma[ty][tx - 1];
-    const float lE = s_aaLuma[ty][tx + 1];
+    const float3 cN = s_aaCol[ty - 1][tx];
+    const float3 cS = s_aaCol[ty + 1][tx];
+    const float3 cW = s_aaCol[ty][tx - 1];
+    const float3 cE = s_aaCol[ty][tx + 1];
 
-    const float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
-    const float lMin = min(lM, min(min(lN, lS), min(lW, lE)));
-    const float range = lMax - lMin;
-    if (AntiAliasing <= 0.0f || range < max(0.0312f, lMax * 0.125f))
+    // Luma first (identical to the luma-only version); only where luma sees no edge, the colour
+    // channel with the largest range may carry one (red next to a blue of the same brightness).
+    float3 axis = kLuma601;
+    float strength = AntiAliasing;
+    {
+        const float lM0 = dot(cM.rgb, kLuma601);
+        const float lMax0 = max(lM0, max(max(dot(cN, kLuma601), dot(cS, kLuma601)), max(dot(cW, kLuma601), dot(cE, kLuma601))));
+        const float lMin0 = min(lM0, min(min(dot(cN, kLuma601), dot(cS, kLuma601)), min(dot(cW, kLuma601), dot(cE, kLuma601))));
+        if (lMax0 - lMin0 < max(0.0312f, lMax0 * 0.125f))
+        {
+            const float3 cHi = max(cM.rgb, max(max(cN, cS), max(cW, cE)));
+            const float3 cr = cHi - min(cM.rgb, min(min(cN, cS), min(cW, cE)));
+            axis = MaxChannelAxis(cr);
+            const float kRange = dot(cr, axis);
+            strength = (ColorEdges > 0.0f && kRange >= max(0.0625f, dot(cHi, axis) * 0.125f)) ? AntiAliasing * saturate(ColorEdges) : 0.0f;
+        }
+    }
+    if (strength <= 0.0f)
     {
         AaOutputTex[tid.xy] = cM;
         return;
     }
 
-    const float lNW = s_aaLuma[ty - 1][tx - 1];
-    const float lNE = s_aaLuma[ty - 1][tx + 1];
-    const float lSW = s_aaLuma[ty + 1][tx - 1];
-    const float lSE = s_aaLuma[ty + 1][tx + 1];
+    const float lM = dot(cM.rgb, axis);
+    const float lN = dot(cN, axis);
+    const float lS = dot(cS, axis);
+    const float lW = dot(cW, axis);
+    const float lE = dot(cE, axis);
+    const float lNW = dot(s_aaCol[ty - 1][tx - 1], axis);
+    const float lNE = dot(s_aaCol[ty - 1][tx + 1], axis);
+    const float lSW = dot(s_aaCol[ty + 1][tx - 1], axis);
+    const float lSE = dot(s_aaCol[ty + 1][tx + 1], axis);
 
     const float2 inv = 1.0f / float2(dim);
     const float2 uv = (float2(p) + 0.5f) * inv;
@@ -137,15 +165,15 @@ void CS_LS2_EdgeAA(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     // Walk along the edge in both directions with bilinear interpolation.
     float2 uv1 = uvEdge - offs;
     float2 uv2 = uvEdge + offs;
-    float end1 = AaLumaAt(uv1) - lAvg;
-    float end2 = AaLumaAt(uv2) - lAvg;
+    float end1 = AaKeyAt(uv1, axis) - lAvg;
+    float end2 = AaKeyAt(uv2, axis) - lAvg;
     bool done1 = abs(end1) >= gradScaled;
     bool done2 = abs(end2) >= gradScaled;
     [unroll]
     for (int i = 1; i < 8; ++i)
     {
-        if (!done1) { uv1 -= offs * kEdgeSearchSteps[i]; end1 = AaLumaAt(uv1) - lAvg; done1 = abs(end1) >= gradScaled; }
-        if (!done2) { uv2 += offs * kEdgeSearchSteps[i]; end2 = AaLumaAt(uv2) - lAvg; done2 = abs(end2) >= gradScaled; }
+        if (!done1) { uv1 -= offs * kEdgeSearchSteps[i]; end1 = AaKeyAt(uv1, axis) - lAvg; done1 = abs(end1) >= gradScaled; }
+        if (!done2) { uv2 += offs * kEdgeSearchSteps[i]; end2 = AaKeyAt(uv2, axis) - lAvg; done2 = abs(end2) >= gradScaled; }
     }
 
     const float dist1 = horz ? (uv.x - uv1.x) : (uv.y - uv1.y);
@@ -175,7 +203,7 @@ void CS_LS2_EdgeAA(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     float2 uvF = uv;
     if (horz) uvF.y += finalOffset * stepLen; else uvF.x += finalOffset * stepLen;
     const float4 cAA = AaInputTex.SampleLevel(LinearSampler, uvF, 0.0f);
-    AaOutputTex[tid.xy] = lerp(cM, cAA, saturate(AntiAliasing));
+    AaOutputTex[tid.xy] = lerp(cM, cAA, saturate(strength));
 }
 
 // =============================================================================
@@ -390,6 +418,37 @@ void LoadBlock4x4(float2 inUv, uint2 texDim, out float3 col[4][4], out float lum
     }
 }
 
+// [LS2] ColorEdges: a 2x2 cell whose luma is flat but whose colour is not (two colours of the same
+// brightness) counts as an edge. 0.06 on one channel is well above the 0.025 luma gate, so grey and
+// near-grey content never takes this path.
+bool IsColorEdge2x2(float3 c00, float3 c10, float3 c01, float3 c11)
+{
+    const float3 cr = max(max(c00, c10), max(c01, c11)) - min(min(c00, c10), min(c01, c11));
+    return ColorEdges > 0.0f && max(cr.r, max(cr.g, cr.b)) > 0.06f;
+}
+
+// Where the central 2x2 has flat luma but a colour edge, the edge metric runs on the channel that
+// changes most, so the kernel follows the colour edge. Returns true and the luma lo/hi/avg of the
+// central 2x2 (sharpening and deringing stay in luma) when it re-keyed lum.
+bool KeyBlockOnColor(float3 col[4][4], inout float lum[4][4], out float lLo, out float lHi, out float lAvg)
+{
+    lLo = min(min(lum[1][1], lum[1][2]), min(lum[2][1], lum[2][2]));
+    lHi = max(max(lum[1][1], lum[1][2]), max(lum[2][1], lum[2][2]));
+    lAvg = 0.25f * (lum[1][1] + lum[1][2] + lum[2][1] + lum[2][2]);
+    if (lHi - lLo > 0.025f || !IsColorEdge2x2(col[1][1], col[1][2], col[2][1], col[2][2]))
+        return false;
+    const float3 axis = MaxChannelAxis(max(max(col[1][1], col[1][2]), max(col[2][1], col[2][2])) -
+                                       min(min(col[1][1], col[1][2]), min(col[2][1], col[2][2])));
+    [unroll]
+    for (int y = 0; y < 4; ++y)
+    {
+        [unroll]
+        for (int x = 0; x < 4; ++x)
+            lum[y][x] = dot(col[y][x], axis);
+    }
+    return true;
+}
+
 void ComputeEdgeMetric(float3 col[4][4], float lum[4][4], float2 f,
                        out float lo, out float hi, out float lAvg4,
                        out float mxx, out float myy, out float mxy,
@@ -460,10 +519,18 @@ float3 EdgeAdaptiveSample(float2 inUv, uint2 texDim, out float lo, out float hi,
     float lum[4][4];
     float2 f;
     LoadBlock4x4(inUv, texDim, col, lum, f);
+    float lLo, lHi, lAvg;
+    const bool keyed = KeyBlockOnColor(col, lum, lLo, lHi, lAvg);
 
     float mxx, myy, mxy;
     float3 cMin, cMax;
     ComputeEdgeMetric(col, lum, f, lo, hi, lAvg4, mxx, myy, mxy, cMin, cMax);
+    if (keyed)
+    {
+        lo = lLo;
+        hi = lHi;
+        lAvg4 = lAvg;
+    }
 
     float3 acc = 0.0f;
     float wsum = 0.0f;
@@ -493,10 +560,18 @@ float3 EdgeAdaptiveSampleXe(float2 inUv, uint2 texDim, out float lo, out float h
     float lum[4][4];
     float2 f;
     LoadBlock4x4(inUv, texDim, col, lum, f);
+    float lLo, lHi, lAvg;
+    const bool keyed = KeyBlockOnColor(col, lum, lLo, lHi, lAvg);
 
     float mxxF, myyF, mxyF;
     float3 cMin, cMax;
     ComputeEdgeMetric(col, lum, f, lo, hi, lAvg4, mxxF, myyF, mxyF, cMin, cMax);
+    if (keyed)
+    {
+        lo = lLo;
+        hi = lHi;
+        lAvg4 = lAvg;
+    }
 
     const min16float mxx = min16float(mxxF);
     const min16float myy = min16float(myyF);
@@ -553,14 +628,18 @@ void CS_LS2_ReconstructFlat(uint3 tid : SV_DispatchThreadID, uint gidx : SV_Grou
         const float2 pc = inUv * float2(texDim) - 0.5f;
         const int2 cc = int2(floor(pc));
         const int2 mc = int2(texDim) - 1;
-        const float l00 = LumaOf(InputTex.Load(int3(clamp(cc, int2(0, 0), mc), 0)).rgb);
-        const float l10 = LumaOf(InputTex.Load(int3(clamp(cc + int2(1, 0), int2(0, 0), mc), 0)).rgb);
-        const float l01 = LumaOf(InputTex.Load(int3(clamp(cc + int2(0, 1), int2(0, 0), mc), 0)).rgb);
-        const float l11 = LumaOf(InputTex.Load(int3(clamp(cc + int2(1, 1), int2(0, 0), mc), 0)).rgb);
+        const float3 c00 = InputTex.Load(int3(clamp(cc, int2(0, 0), mc), 0)).rgb;
+        const float3 c10 = InputTex.Load(int3(clamp(cc + int2(1, 0), int2(0, 0), mc), 0)).rgb;
+        const float3 c01 = InputTex.Load(int3(clamp(cc + int2(0, 1), int2(0, 0), mc), 0)).rgb;
+        const float3 c11 = InputTex.Load(int3(clamp(cc + int2(1, 1), int2(0, 0), mc), 0)).rgb;
+        const float l00 = LumaOf(c00);
+        const float l10 = LumaOf(c10);
+        const float l01 = LumaOf(c01);
+        const float l11 = LumaOf(c11);
         const float lo = min(min(l00, l10), min(l01, l11));
         const float hi = max(max(l00, l10), max(l01, l11));
 
-        if (hi - lo > 0.025f)
+        if (hi - lo > 0.025f || IsColorEdge2x2(c00, c10, c01, c11))
         {
             isEdge = true;
             InterlockedAdd(s_ctaEdgeCount, 1u, localIdx);
@@ -646,17 +725,21 @@ void CS_LS2_Reconstruct(uint3 tid : SV_DispatchThreadID)
     const float2 pc = inUv * float2(texDim) - 0.5f;
     const int2 cc = int2(floor(pc));
     const int2 mc = int2(texDim) - 1;
-    const float l00 = LumaOf(InputTex.Load(int3(clamp(cc, int2(0, 0), mc), 0)).rgb);
-    const float l10 = LumaOf(InputTex.Load(int3(clamp(cc + int2(1, 0), int2(0, 0), mc), 0)).rgb);
-    const float l01 = LumaOf(InputTex.Load(int3(clamp(cc + int2(0, 1), int2(0, 0), mc), 0)).rgb);
-    const float l11 = LumaOf(InputTex.Load(int3(clamp(cc + int2(1, 1), int2(0, 0), mc), 0)).rgb);
+    const float3 c00 = InputTex.Load(int3(clamp(cc, int2(0, 0), mc), 0)).rgb;
+    const float3 c10 = InputTex.Load(int3(clamp(cc + int2(1, 0), int2(0, 0), mc), 0)).rgb;
+    const float3 c01 = InputTex.Load(int3(clamp(cc + int2(0, 1), int2(0, 0), mc), 0)).rgb;
+    const float3 c11 = InputTex.Load(int3(clamp(cc + int2(1, 1), int2(0, 0), mc), 0)).rgb;
+    const float l00 = LumaOf(c00);
+    const float l10 = LumaOf(c10);
+    const float l01 = LumaOf(c01);
+    const float l11 = LumaOf(c11);
     float lo = min(min(l00, l10), min(l01, l11));
     float hi = max(max(l00, l10), max(l01, l11));
     float lAvg4 = 0.25f * (l00 + l10 + l01 + l11);
 
     float3 base;
     [branch]
-    if (hi - lo > 0.025f)
+    if (hi - lo > 0.025f || IsColorEdge2x2(c00, c10, c01, c11))
         base = EdgeAdaptiveSample(inUv, texDim, lo, hi, lAvg4);
     else
         base = InputTex.SampleLevel(LinearSampler, inUv, 0.0f).rgb;

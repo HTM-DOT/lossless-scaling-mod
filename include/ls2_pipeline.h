@@ -44,6 +44,7 @@ public:
     void SetParamsForTesting(float sharpness, float deringing, float antialiasing, float detail_strength);
     void SetDetailSourceForTesting(Ls2DetailSource source);
     void SetUpscaleModeForTesting(uint32_t mode);
+    void SetColorEdgesForTesting(float color_edges);
     uint64_t ReconstructCount() const { return reconstruct_count_; }
 
 private:

@@ -218,6 +218,7 @@ void TestSha256AndIniConfig() {
     CHECK(def.lsfg5_mode == lsmod::PipelineMode::Option, "LSFG5 default mode must be Option");
     CHECK(!def.enable_waitable_swapchain, "Waitable swapchain must default off");
     CHECK(def.ls2_sharpness == 0.0f, "LS2 sharpening must default off");
+    CHECK(def.ls2_color_edges == 0.0f, "LS2 ColorEdges must default off when the INI omits it");
     CHECK(!lsmod::ModConfig{}.lsfg4_intel_performance_flow, "Intel must use LSFG 3.1's normal flow by default");
     CHECK(!def.lsfg4_intel_performance_flow, "IntelPerformanceFlow must default off when the INI omits it");
     CHECK(def.lsfg4_flow_capture_seconds == 0, "FlowCapture must default off when the INI omits it");
@@ -848,6 +849,70 @@ void TestLs2QualityVsGroundTruth(WarpEnv& env, HMODULE ori) {
                                     mode, aa, detail, dering, q.psnr, q.edge_psnr, q.jag_px, q.width_px, q.de_edges, q.de_sat, q.tex_corr, q.tex_energy);
                     }
     }
+
+    // [LS2] ColorEdges on this scene: its edges all carry a luma step, so the result must stay put.
+    ls2->SetColorEdgesForTesting(1.0f);
+    const QualityScore q_color = run(true, 1, 0.30f, def.ls2_deringing, def.ls2_antialiasing, def.ls2_detail_strength);
+    ls2->SetColorEdgesForTesting(0.0f);
+
+    // [LS2] ColorEdges on a rotated edge between a red and a blue of the same luma: the luma-only
+    // gates leave it to bilinear (staircase + blur); ColorEdges sends it through AA and the edge kernel.
+    float iso_de_off = 0.0f, iso_de_on = 0.0f;
+    {
+        auto iso_color = [](float u, float v, float* rgb) {
+            const float d = (u - 0.5f) * 0.94f + (v - 0.5f) * 0.5625f * 0.34f; // ~20 degrees off vertical
+            if (d < 0.0f) { rgb[0] = 0.85f; rgb[1] = 0.15f; rgb[2] = 0.15f; }  // luma 0.359
+            else          { rgb[0] = 0.25f; rgb[1] = 0.30f; rgb[2] = 0.95f; }  // luma 0.359
+        };
+        std::vector<uint32_t> iso_px(IW * IH);
+        for (uint32_t y = 0; y < IH; ++y)
+            for (uint32_t x = 0; x < IW; ++x) {
+                float c[3];
+                iso_color((x + 0.5f) / IW, (y + 0.5f) / IH, c);
+                auto q8 = [](float f) { return static_cast<uint32_t>(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f)); };
+                iso_px[y * IW + x] = (255u << 24) | (q8(c[2]) << 16) | (q8(c[1]) << 8) | q8(c[0]);
+            }
+        std::vector<float> iso_gt(OW * OH * 4, 1.0f);
+        std::vector<uint8_t> band(OW * OH, 0);
+        for (uint32_t y = 0; y < OH; ++y)
+            for (uint32_t x = 0; x < OW; ++x) {
+                float acc[3] = {0, 0, 0};
+                for (int sy = 0; sy < 8; ++sy)
+                    for (int sx = 0; sx < 8; ++sx) {
+                        float c[3];
+                        iso_color((x + (sx + 0.5f) / 8.0f) / OW, (y + (sy + 0.5f) / 8.0f) / OH, c);
+                        for (int k = 0; k < 3; ++k) acc[k] += c[k];
+                    }
+                for (int k = 0; k < 3; ++k) iso_gt[(y * OW + x) * 4 + k] = acc[k] / 64.0f;
+                const float r = iso_gt[(y * OW + x) * 4];
+                band[y * OW + x] = (r > 0.27f && r < 0.83f) ? 1 : 0; // partly covered pixels
+            }
+        // Widen the band by 1 px so a blurred edge is scored too.
+        std::vector<uint8_t> band2 = band;
+        for (uint32_t y = 1; y + 1 < OH; ++y)
+            for (uint32_t x = 1; x + 1 < OW; ++x)
+                if (band[y * OW + x - 1] || band[y * OW + x + 1]) band2[y * OW + x] = 1;
+        const Tex saved_input = rig.input;
+        rig.input = MakeTex(dev, IW, IH, DXGI_FORMAT_R8G8B8A8_UNORM, iso_px.data(), IW * 4, false);
+        auto iso_de = [&](float color_edges) {
+            hooks.ForceVariantsForTesting(true, false);
+            ls2->SetDetailSourceForTesting(lsmod::Ls2DetailSource::Auto);
+            ls2->SetUpscaleModeForTesting(1);
+            ls2->SetParamsForTesting(0.30f, def.ls2_deringing, def.ls2_antialiasing, def.ls2_detail_strength);
+            ls2->SetColorEdgesForTesting(color_edges);
+            rig.RunAll(ctx);
+            const auto img = ReadbackF32(dev, ctx, rig.out.tex.Get());
+            double de = 0.0;
+            size_t n = 0;
+            for (size_t i = 0; i < band2.size(); ++i)
+                if (band2[i]) { de += DeltaE(&img[i * 4], &iso_gt[i * 4]); ++n; }
+            return static_cast<float>(de / std::max<size_t>(n, 1));
+        };
+        iso_de_off = iso_de(0.0f);
+        iso_de_on = iso_de(1.0f);
+        ls2->SetColorEdgesForTesting(0.0f);
+        rig.input = saved_input;
+    }
     hooks.ForceVariantsForTesting(false, false);
 
     std::printf("       quality vs supersampled ground truth (%zu edge px)   PSNR   edge-PSNR  staircase  edge width\n", edge_count);
@@ -869,6 +934,11 @@ void TestLs2QualityVsGroundTruth(WarpEnv& env, HMODULE ori) {
     row2("LS2 without AA", ls2_noaa);
     row2("LS2 default", q_ls2);
     row2("LS2 + Sharpness 0.30", q_sharp);
+    row("LS2 + Sharpness 0.30 + ColorEdges 1", q_color);
+    std::printf("         red/blue edge of equal luma, dE in the edge band: ColorEdges 0 %.2f, ColorEdges 1 %.2f\n", iso_de_off, iso_de_on);
+    CHECK(q_color.psnr > q_sharp.psnr - 0.05f && q_color.jag_px < q_sharp.jag_px * 1.05f + 1e-3f,
+          "ColorEdges must not change edges that already have a luma step");
+    CHECK(iso_de_on < iso_de_off * 0.9f, "ColorEdges must cut the colour error on an equal-luma edge by > 10%");
     // Hull-limited sharpening: narrower edges, no new staircase, texture contrast still bounded.
     CHECK(q_sharp.width_px <= q_ls2.width_px + 1e-3f, "Sharpness must not widen edges");
     CHECK(q_sharp.jag_px < q_ls2.jag_px * 1.10f, "Sharpness must not bring the staircase back");

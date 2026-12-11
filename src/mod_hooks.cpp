@@ -467,6 +467,7 @@ ModConfig LoadModConfigFromIni(std::wstring_view ini_path) {
     cfg.ls2_deringing = std::clamp(ReadIniFloat(ini, L"LS2", L"DeringingStrength", cfg.ls2_deringing), 0.0f, 1.0f);
     cfg.ls2_antialiasing = std::clamp(ReadIniFloat(ini, L"LS2", L"AntiAliasing", cfg.ls2_antialiasing), 0.0f, 1.0f);
     cfg.ls2_detail_strength = std::clamp(ReadIniFloat(ini, L"LS2", L"DetailStrength", cfg.ls2_detail_strength), 0.0f, 2.0f);
+    cfg.ls2_color_edges = std::clamp(ReadIniFloat(ini, L"LS2", L"ColorEdges", cfg.ls2_color_edges), 0.0f, 1.0f);
     {
         wchar_t up[32]{};
         GetPrivateProfileStringW(L"LS2", L"Upscaler", L"edge", up, 32, ini);
@@ -826,10 +827,10 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
     // One line per start with the values actually in effect, so a test can be matched to the
     // build and INI that produced it (an old DLL never prints GhostFree).
     LogMessage(L"INFO", L"config: LSFG4 mode=%d ConsistencyWeight=%.2f OcclusionFallback=%.2f OcclusionStart=%.2f "
-                        L"GhostFree=%.2f EdgeSnap=%.2f HudGuard=%.2f FlowSmoothing=%.2f TemporalPrior=%d | LS2 Sharpness=%.2f | shaders=%ls",
+                        L"GhostFree=%.2f EdgeSnap=%.2f HudGuard=%.2f FlowSmoothing=%.2f TemporalPrior=%d | LS2 Sharpness=%.2f ColorEdges=%.2f | shaders=%ls",
                static_cast<int>(config_.lsfg4_mode), config_.lsfg4_consistency_weight, config_.lsfg4_occlusion_fallback,
                config_.lsfg4_occlusion_start, config_.lsfg4_ghost_free, config_.lsfg4_edge_snap, config_.lsfg4_hud_guard, config_.lsfg4_flow_smoothing,
-               config_.lsfg4_temporal_prior, config_.ls2_sharpness, config_.shader_directory.c_str());
+               config_.lsfg4_temporal_prior, config_.ls2_sharpness, config_.ls2_color_edges, config_.shader_directory.c_str());
     Telemetry::Instance().Configure(config_.telemetry_enabled, ModDataDirectory());
     ls2_ = std::make_unique<LS2Pipeline>(config_);
     lsfg4_ = std::make_unique<LSFG4Pipeline>(config_);

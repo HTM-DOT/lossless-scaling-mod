@@ -239,6 +239,12 @@ void LS2Pipeline::SetUpscaleModeForTesting(uint32_t mode) {
     params_dirty_ = true;
 }
 
+void LS2Pipeline::SetColorEdgesForTesting(float color_edges) {
+    std::lock_guard lock(mutex_);
+    config_.ls2_color_edges = color_edges;
+    params_dirty_ = true;
+}
+
 void LS2Pipeline::SetDetailSourceForTesting(Ls2DetailSource source) {
     std::lock_guard lock(mutex_);
     config_.ls2_detail_source = source;
@@ -259,6 +265,7 @@ bool LS2Pipeline::UpdateParamsBuffer(ID3D11DeviceContext* ctx, float detail_gain
     params.DetailStrength = config_.ls2_detail_strength * detail_gain;
     params.HdrPeakScale = 1.0f;
     params.UpscaleMode = static_cast<float>(config_.ls2_upscale_mode);
+    params.ColorEdges = config_.ls2_color_edges;
     std::memcpy(mapped.pData, &params, sizeof(params));
     ctx->Unmap(params_cb_.Get(), 0);
     params_dirty_ = false;

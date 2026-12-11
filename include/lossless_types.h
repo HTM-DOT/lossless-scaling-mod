@@ -115,7 +115,7 @@ struct alignas(16) LS2ParamsCB {
     float DetailStrength;    // Gain applied to the luma detail residual [0..2]
     float HdrPeakScale;      // 1.0 SDR
     float UpscaleMode;       // 0 = LS1-exact bilinear base, 1 = edge-adaptive directional base
-    float Pad1;
+    float ColorEdges;        // 0..1: edges between colours of the same brightness also get AA and the edge kernel
     float Pad2;
 };
 static_assert(sizeof(LS2ParamsCB) == 32, "LS2ParamsCB must be 32 bytes");
@@ -211,6 +211,7 @@ struct ModConfig {
     float ls2_antialiasing = 0.80f;
     float ls2_detail_strength = 0.30f;
     uint32_t ls2_upscale_mode = 1; // 0 = LS1 bilinear base, 1 = edge-adaptive
+    float ls2_color_edges = 0.0f;  // 1: luma-flat colour edges (red next to a blue of the same brightness) are treated as edges
 
     float lsfg4_consistency_weight = 1.0f;
     float lsfg4_scene_cut_threshold = 0.30f;
