@@ -48,7 +48,7 @@ cbuffer LSFG4ParamsCB : register(b1)
     float FlowSmoothing;      // 0..1: bilateral smoothing of flow vectors (noisy fast motion)
     float PreSmoothed;        // 1.0 when CS_LSFG4_SmoothFlow already filtered t2/t3 at flow res
     float HudGuard;           // >0: show pixels whose cross neighbourhood is unchanged unwarped, whatever the flow
-    float _Pad5;
+    float OcclusionStart;     // endpoint error where OcclusionFallback starts (full effect at +0.18)
 };
 
 SamplerState Sampler  : register(s0);
@@ -313,7 +313,7 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
     const bool nearFrame0 = ts < 0.5f;
     if (OcclusionFallback > 0.0f)
     {
-        const float bothBad = (ConsistencyWeight > 0.0f) ? smoothstep(0.12f, 0.30f, min(errA, errB)) : 0.0f;
+        const float bothBad = (ConsistencyWeight > 0.0f) ? smoothstep(OcclusionStart, OcclusionStart + 0.18f, min(errA, errB)) : 0.0f;
         if (bothBad > 0.0f)
         {
             const float4 nearest = nearFrame0 ? Frame0Tex.SampleLevel(Sampler, uv, 0.0f)

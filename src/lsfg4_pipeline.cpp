@@ -536,6 +536,7 @@ bool LSFG4Pipeline::UpdateParamsBuffer(ID3D11DeviceContext* ctx, bool pre_smooth
     p.FlowSmoothing = config_.lsfg4_flow_smoothing;
     p.PreSmoothed = pre_smoothed ? 1.0f : 0.0f;
     p.HudGuard = config_.lsfg4_hud_guard;
+    p.OcclusionStart = config_.lsfg4_occlusion_start;
     std::memcpy(mapped.pData, &p, sizeof(p));
     ctx->Unmap(params_cb_.Get(), 0);
     params_dirty_ = false;
