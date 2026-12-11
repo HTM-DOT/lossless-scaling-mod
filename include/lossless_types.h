@@ -146,8 +146,12 @@ struct alignas(16) LSFG4ParamsCB {
     float PreSmoothed;        // 1.0 when CS_LSFG4_SmoothFlow already filtered t2/t3 this frame
     float HudGuard;           // >0: unchanged pixels (centre + 4 neighbours) are shown unwarped whatever the flow (static HUD/text)
     float OcclusionStart;     // Endpoint error where OcclusionFallback starts; full effect at +0.18 (default 0.12)
+    float GhostFree;          // [0..1] one source per pixel (winning candidate, nearer endpoint when its ends disagree): no double images
+    float Pad0;
+    float Pad1;
+    float Pad2;
 };
-static_assert(sizeof(LSFG4ParamsCB) == 32, "LSFG4ParamsCB must be 32 bytes");
+static_assert(sizeof(LSFG4ParamsCB) == 48, "LSFG4ParamsCB must be 48 bytes");
 
 enum class ShaderRole : uint8_t {
     Unknown = 0,
@@ -214,7 +218,8 @@ struct ModConfig {
     float lsfg4_logit_smoothing = 0.0f; // measured: ~1% gain for 16 extra samples; flow smoothing does the work
     float lsfg4_flow_smoothing = 1.0f;
     float lsfg4_hud_guard = 0.0f;
-    float lsfg4_occlusion_start = 0.12f; // lower = fallback to the nearest real frame acts on smaller errors (less halo, more judder)       // 1: static HUD/text over a moving scene is not warped (neutral 0 = previous behaviour)
+    float lsfg4_occlusion_start = 0.12f; // lower = fallback to the nearest real frame acts on smaller errors (less halo, more judder)
+    float lsfg4_ghost_free = 0.0f;       // 1: never mix the two frames in one pixel (no ghosting; wrong flow shows as a shifted edge instead)
     int lsfg4_flow_capture_seconds = 0; // >0: dump one generated frame every N s (debug, no hotkey needed)
     int lsfg4_flow_capture_max = 40;    // timed captures per game (FlowCaptureMax)
     int lsfg4_flow_capture_burst = 1;   // 2: also hold back f3, so the (f0, f2) pair is dumped as fNN_prev_ (temporal truth)
