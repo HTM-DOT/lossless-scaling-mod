@@ -43,7 +43,8 @@ namespace LS2LSFG4.UiHook
     }
 
     /// <summary>
-    /// Per-profile variant flags (bit 1 = LS2, bit 2 = LSFG 4, bit 4 = LSFG 5), persisted outside the app's own
+    /// Per-profile variant flags (bit 1 = LS2, bit 2 = LSFG 4, bit 4 = LSFG 5, bit 16 = LS3, bit 32 = LS3 forced to
+    /// its Eco tier), persisted outside the app's own
     /// XML settings so LosslessScaling.dll's XmlSerializer never sees an unknown enum value.
     /// </summary>
     internal static class VariantStore
@@ -51,6 +52,8 @@ namespace LS2LSFG4.UiHook
         public const int BitLs2 = 1;
         public const int BitLsfg4 = 2;
         public const int BitLsfg5 = 4;
+        public const int BitLs3 = 16;
+        public const int BitLs3ForceEco = 32;
 
         private static readonly object Gate = new object();
         private static Dictionary<string, int> _map;
@@ -167,7 +170,21 @@ namespace LS2LSFG4.UiHook
     /// <summary>Bridge to the native proxy (Lossless.dll, mod API version 2 = LS2/LSFG 4, 3 = + LSFG 5).</summary>
     internal static unsafe class NativeBridge
     {
+        public const uint CapLs2 = 1u;
+        public const uint CapLsfg4 = 2u;
+        public const uint CapLsfg5 = 4u;
+        public const uint CapLs3 = 8u;
+
         public static int Version { get; private set; }
+
+        /// <summary>Variants the native DLL can run (LsModGetCapabilities, or derived from Version on older DLLs).</summary>
+        public static uint Capabilities { get; private set; }
+
+        [DllImport("Lossless.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        private static extern uint LsModGetCapabilities();
+
+        /// <summary>What an older DLL without LsModGetCapabilities runs: LS2 + LSFG 4, + LSFG 5 from API 3.</summary>
+        internal static uint FallbackCapabilities(int version) => CapLs2 | CapLsfg4 | (version >= 3 ? CapLsfg5 : 0u);
 
         [DllImport("Lossless.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern int LsModGetApiVersion();
@@ -186,8 +203,16 @@ namespace LS2LSFG4.UiHook
                     Log.Write("Native mod API version " + version + " < 2: UI left untouched.");
                     return false;
                 }
+                try
+                {
+                    Capabilities = LsModGetCapabilities();
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    Capabilities = FallbackCapabilities(version); // older Lossless.dll: no LS3
+                }
                 LsModRegisterVariantResolver(&ResolveForNative);
-                Log.Write("Connected to native LS2/LSFG4 mod (API " + version + ").");
+                Log.Write("Connected to native LS2/LSFG4 mod (API " + version + ", capabilities " + Capabilities + ").");
                 return true;
             }
             catch (Exception ex)

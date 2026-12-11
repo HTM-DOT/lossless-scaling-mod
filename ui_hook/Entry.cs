@@ -156,7 +156,11 @@ namespace LS2LSFG4.UiHook
             int made = 0;
             if (scaling != null)
             {
-                var ov = OverlayCombo.TryCreate(scaling, new[] { ("LS2", VariantStore.BitLs2) });
+                var items = (NativeBridge.Capabilities & NativeBridge.CapLs3) != 0
+                    ? new[] { ("LS3", VariantStore.BitLs3), ("LS2", VariantStore.BitLs2) }
+                    : new[] { ("LS2", VariantStore.BitLs2) };
+                // Any scaling choice also clears the LS3 Eco flag, so only one upscaler bit survives.
+                var ov = OverlayCombo.TryCreate(scaling, items, VariantStore.BitLs3ForceEco);
                 if (ov != null) { Overlays.Add(new WeakReference<OverlayCombo>(ov)); ++made; }
             }
             if (framegen != null)
@@ -195,22 +199,24 @@ namespace LS2LSFG4.UiHook
         private readonly ComboBox _orig;
         private readonly ComboBox _overlay;
         private readonly (string Label, int Bit)[] _items; // custom entries, shown in this order after item0
+        private readonly int _alsoClear;                   // extra bits of this list cleared on every choice
         private bool _syncing;
 
-        private OverlayCombo(ComboBox orig, ComboBox overlay, (string, int)[] items)
+        private OverlayCombo(ComboBox orig, ComboBox overlay, (string, int)[] items, int alsoClear)
         {
             _orig = orig;
             _overlay = overlay;
             _items = items;
+            _alsoClear = alsoClear;
         }
 
         private int N => _items.Length;
 
-        public static OverlayCombo TryCreate(ComboBox orig, (string, int)[] items)
+        public static OverlayCombo TryCreate(ComboBox orig, (string, int)[] items, int alsoClear = 0)
         {
             if (orig.Items.Count < 2 || items.Length == 0) return null;
             var overlay = new ComboBox();
-            var oc = new OverlayCombo(orig, overlay, items);
+            var oc = new OverlayCombo(orig, overlay, items, alsoClear);
             oc.CopyLook();
             if (!oc.Insert())
             {
@@ -367,6 +373,7 @@ namespace LS2LSFG4.UiHook
                 // and the native thunk asks ProfileResolver for this profile's bits.
                 string key = AppReflection.ProfileKey(profile);
                 for (int i = 0; i < N; ++i) VariantStore.Set(key, _items[i].Bit, i == chosen);
+                if (_alsoClear != 0) VariantStore.Set(key, _alsoClear, false);
                 _syncing = true;
                 try
                 {

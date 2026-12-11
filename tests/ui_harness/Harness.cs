@@ -46,6 +46,9 @@ namespace UI
         {
             new Profile { Title = "Default", Path = "", ScalingType = 1, FrameGeneration = 1 },
             new Profile { Title = "Roblox", Path = "RobloxPlayerBeta.exe", ScalingType = 1, FrameGeneration = 1 },
+            // Pre-seeded in profiles.txt before the hook loads (legacy / mixed bit patterns).
+            new Profile { Title = "Legacy", Path = "legacy.exe", ScalingType = 1, FrameGeneration = 1 },
+            new Profile { Title = "Old", Path = "old.exe", ScalingType = 1, FrameGeneration = 1 },
         };
         internal UI.Pages.ProfilePage Page;
         public int LastAppliedVariants = -99;
@@ -150,9 +153,49 @@ namespace UI
             if (!cond) ++_failures;
         }
 
+        // profiles.txt lines written before the hook reads them: LS3 + Eco flag + LSFG 5 (16|32|4), a pre-LS3
+        // LS2 + LSFG 4 profile (1|2), and a junk line that must be ignored.
+        private const int LegacyBits = 16 | 32 | 4;
+        private const int OldBits = 1 | 2;
+
+        private static void SeedProfiles()
+        {
+            string dir = Environment.GetEnvironmentVariable("LS2LSFG4_DATA_DIR");
+            if (string.IsNullOrEmpty(dir)) return;
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(System.IO.Path.Combine(dir, "profiles.txt"),
+                LegacyBits + "\tLegacy\u001flegacy.exe\n" + OldBits + "\tOld\u001fold.exe\nnot-a-number\tJunk\n");
+        }
+
+        private static int StoredBits(string title)
+        {
+            string store = System.IO.Path.Combine(Environment.GetEnvironmentVariable("LS2LSFG4_DATA_DIR") ?? "", "profiles.txt");
+            if (!File.Exists(store)) return -1;
+            foreach (string line in File.ReadAllLines(store))
+            {
+                int tab = line.IndexOf('\t');
+                if (tab > 0 && line.Substring(tab + 1).StartsWith(title + "\u001f") && int.TryParse(line.Substring(0, tab), out int b))
+                    return b;
+            }
+            return 0; // no line = no variant bits
+        }
+
+        private static object HookMember(string type, string member, params object[] args)
+        {
+            var asm = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "LS2LSFG4.UiHook");
+            var t = asm?.GetType(type);
+            if (t == null) return null;
+            const System.Reflection.BindingFlags F = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public |
+                                                     System.Reflection.BindingFlags.NonPublic;
+            var m = t.GetMethod(member, F);
+            if (m != null) return m.Invoke(null, args);
+            return t.GetProperty(member, F)?.GetValue(null);
+        }
+
         [STAThread]
         public static int Main()
         {
+            SeedProfiles();
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             var mw = new MainWindow();
             int exitCode = 2;
@@ -208,15 +251,21 @@ namespace UI
             if (ovScaling == null || ovFg == null) return;
 
             ComboBox st = mw.Page.ScalingType, fg = mw.Page.FrameGeneration;
-            Check(ovScaling.Items.Count == st.Items.Count + 1, "scaling overlay has one extra entry");
-            Check(Text(ovScaling, 0) == "Off" && Text(ovScaling, 1) == "LS2" && Text(ovScaling, 2) == "LS1" && Text(ovScaling, 3) == "FSR",
-                  "scaling order: Off, LS2, LS1, FSR ... (LS2 first, LS1 kept)");
+            Check(Convert.ToUInt32(HookMember("LS2LSFG4.UiHook.NativeBridge", "Capabilities")) == 15u,
+                  "LsModGetCapabilities = LS2|LSFG4|LSFG5|LS3 (15)");
+            Check(Convert.ToUInt32(HookMember("LS2LSFG4.UiHook.NativeBridge", "FallbackCapabilities", 2)) == 3u &&
+                  Convert.ToUInt32(HookMember("LS2LSFG4.UiHook.NativeBridge", "FallbackCapabilities", 3)) == 7u,
+                  "older DLL without LsModGetCapabilities: LS2+LSFG4 (API 2), +LSFG5 (API 3), never LS3");
+            Check(ovScaling.Items.Count == st.Items.Count + 2, "scaling overlay has two extra entries (LS3, LS2)");
+            Check(Text(ovScaling, 0) == "Off" && Text(ovScaling, 1) == "LS3" && Text(ovScaling, 2) == "LS2" &&
+                  Text(ovScaling, 3) == "LS1" && Text(ovScaling, 4) == "FSR",
+                  "scaling order: Off, LS3, LS2, LS1, FSR ... (LS1 kept)");
             Check(ovFg.Items.Count == fg.Items.Count + 2, "frame-gen overlay has two extra entries (API 3)");
             Check(Text(ovFg, 0) == "Off" && Text(ovFg, 1) == "LSFG 5" && Text(ovFg, 2) == "LSFG 4" && Text(ovFg, 3) == "LSFG 3.1",
                   "frame-gen order: Off, LSFG 5, LSFG 4, LSFG 3.1 ... (LSFG 3.1 kept)");
-            Check(ovScaling.SelectedIndex == 2 && ovFg.SelectedIndex == 3, "fresh profile shows LS1 / LSFG 3.1 (no variant)");
+            Check(ovScaling.SelectedIndex == 3 && ovFg.SelectedIndex == 3, "fresh profile shows LS1 / LSFG 3.1 (no variant)");
 
-            ovScaling.SelectedIndex = 1; Pump();
+            ovScaling.SelectedIndex = 2; Pump();
             Check(st.SelectedIndex == 1 && mw.Profiles[0].ScalingType == 1, "choosing LS2 keeps the profile enum at LS1 (=1)");
             Check((mw.LastAppliedVariants & 1) == 1, "ApplySettings -> native LS2 active");
 
@@ -232,20 +281,48 @@ namespace UI
             ovFg.SelectedIndex = 2; Pump();
             Check(mw.LastAppliedVariants == 3, "back to LSFG 4");
 
+            ovScaling.SelectedIndex = 1; Pump(); // LS3
+            Check(st.SelectedIndex == 1 && mw.Profiles[0].ScalingType == 1, "choosing LS3 keeps the profile enum at LS1 (=1)");
+            Check(mw.LastAppliedVariants == (16 | 2), "LS3 + LSFG 4: LS2 bit cleared, LSFG 4 bit kept");
+            Check(StoredBits("Default") == (16 | 2), "LS3 + LSFG 4 stored as 18");
+            ovFg.SelectedIndex = 1; Pump();
+            Check(mw.LastAppliedVariants == (16 | 4), "LS3 + LSFG 5");
+            ovFg.SelectedIndex = 2; Pump();
+            ovScaling.SelectedIndex = 2; Pump(); // LS3 -> LS2
+            Check(mw.LastAppliedVariants == 3 && StoredBits("Default") == 3, "LS3 -> LS2 clears bit 16, keeps LSFG 4");
+            ovScaling.SelectedIndex = 1; Pump(); // LS2 -> LS3
+
             int applies = mw.ApplyCount;
-            ovScaling.SelectedIndex = 2; Pump(); // back to LS1: original index unchanged, flag only
-            Check(st.SelectedIndex == 1 && mw.ApplyCount == applies + 1, "LS2 -> LS1 re-applies via ProfileChanged");
+            ovScaling.SelectedIndex = 3; Pump(); // back to LS1: original index unchanged, flag only
+            Check(st.SelectedIndex == 1 && mw.ApplyCount == applies + 1, "LS3 -> LS1 re-applies via ProfileChanged");
             Check(mw.LastAppliedVariants == 2, "LS1 + LSFG 4 -> only LSFG4 active");
 
-            ovScaling.SelectedIndex = 3; Pump(); // FSR
+            ovScaling.SelectedIndex = 4; Pump(); // FSR
             Check(st.SelectedIndex == 2 && mw.Profiles[0].ScalingType == 2, "FSR maps to enum 2");
+            ovScaling.SelectedIndex = 0; Pump(); // Off
+            Check(st.SelectedIndex == 0 && StoredBits("Default") == 2, "Off keeps only the frame-gen bit");
 
-            ovScaling.SelectedIndex = 1; Pump(); // LS2 again on Default
+            ovScaling.SelectedIndex = 1; Pump(); // LS3 again on Default
             // Switch to the second profile (no variants) and back.
             mw.ProfileList.SelectedIndex = 1; Pump(); Pump();
-            Check(ovScaling.SelectedIndex == 2 && ovFg.SelectedIndex == 3, "other profile shows LS1 / LSFG 3.1");
+            Check(ovScaling.SelectedIndex == 3 && ovFg.SelectedIndex == 3, "other profile shows LS1 / LSFG 3.1");
             mw.ProfileList.SelectedIndex = 0; Pump(); Pump();
-            Check(ovScaling.SelectedIndex == 1 && ovFg.SelectedIndex == 2, "Default profile shows LS2 / LSFG 4 again");
+            Check(ovScaling.SelectedIndex == 1 && ovFg.SelectedIndex == 2, "Default profile shows LS3 / LSFG 4 again");
+
+            // Legacy profiles.txt lines.
+            mw.ProfileList.SelectedIndex = 2; Pump(); Pump();
+            Check(ovScaling.SelectedIndex == 1 && ovFg.SelectedIndex == 1, "legacy 16|32|4 shows LS3 / LSFG 5");
+            mw.ActivatedProfile = mw.Profiles[2];
+            mw.ProfileChanged();
+            Check(mw.LastAppliedVariants == (16 | 4), "legacy 16|32|4 -> native LS3 + LSFG 5");
+            mw.ActivatedProfile = null;
+            ovScaling.SelectedIndex = 2; Pump(); // LS2 on the legacy profile
+            Check(StoredBits("Legacy") == (1 | 4) && mw.LastAppliedVariants == (1 | 4), "LS2 clears bits 16 and 32, keeps LSFG 5");
+            mw.ProfileList.SelectedIndex = 3; Pump(); Pump();
+            Check(ovScaling.SelectedIndex == 2 && ovFg.SelectedIndex == 2, "pre-LS3 1|2 shows LS2 / LSFG 4");
+            ovScaling.SelectedIndex = 1; Pump();
+            Check(StoredBits("Old") == (16 | 2) && mw.LastAppliedVariants == (16 | 2), "pre-LS3 profile -> LS3 keeps LSFG 4");
+            mw.ProfileList.SelectedIndex = 0; Pump(); Pump();
 
             // Activation path: ActivatedProfile is the second profile -> resolver must use it.
             mw.ActivatedProfile = mw.Profiles[1];
@@ -253,7 +330,7 @@ namespace UI
             Check(mw.LastAppliedVariants == 0, "resolver uses ActivatedProfile (Roblox profile has no variants)");
             mw.ActivatedProfile = null;
             mw.ProfileChanged();
-            Check(mw.LastAppliedVariants == 3, "resolver falls back to the selected profile");
+            Check(mw.LastAppliedVariants == (16 | 2), "resolver falls back to the selected profile");
 
             string store = System.IO.Path.Combine(Environment.GetEnvironmentVariable("LS2LSFG4_DATA_DIR") ?? "", "profiles.txt");
             Check(File.Exists(store) && File.ReadAllText(store).Contains("Default"), "variant flags persisted per profile");
