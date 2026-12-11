@@ -60,7 +60,7 @@ public:
     void RequestTruthCaptureForTesting(const std::wstring& dir, int pairs = 1);
     void FlushDumpsForTesting(ID3D11DeviceContext* ctx); // dumps are read back on later frames and written in the background
     void RequestDumpForTesting(const std::wstring& dir, int frames);
-    void SetParamsForTesting(float consistency_weight, float scene_cut_threshold, float occlusion_fallback, float logit_smoothing = 0.0f, float flow_smoothing = 0.0f);
+    void SetParamsForTesting(float consistency_weight, float scene_cut_threshold, float occlusion_fallback, float logit_smoothing = 0.0f, float flow_smoothing = 0.0f, float hud_guard = 0.0f);
     void SetTemporalPriorForTesting(int mode);
     // LSFG 5 selected: C_T + learned selector (TemporalPrior=2) whatever [LSFG4] TemporalPrior says.
     void SetLsfg5(bool on) { lsfg5_.store(on, std::memory_order_release); }

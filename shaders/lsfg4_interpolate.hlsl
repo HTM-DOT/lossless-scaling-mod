@@ -47,7 +47,8 @@ cbuffer LSFG4ParamsCB : register(b1)
     float LogitSmoothing;     // 0..1: average confidence with 4 neighbours (stable candidate choice)
     float FlowSmoothing;      // 0..1: bilateral smoothing of flow vectors (noisy fast motion)
     float PreSmoothed;        // 1.0 when CS_LSFG4_SmoothFlow already filtered t2/t3 at flow res
-    float2 _Pad5;
+    float HudGuard;           // >0: show pixels whose cross neighbourhood is unchanged unwarped, whatever the flow
+    float _Pad5;
 };
 
 SamplerState Sampler  : register(s0);
@@ -161,6 +162,31 @@ float PatchLuma(Texture2D<float4> tex, float2 uv, float2 h)
                    PerceptualLuma(tex.SampleLevel(Sampler, uv - h, 0.0f).rgb));
 }
 
+// [LSFG4] HudGuard. Static overlay text over a moving scene (HUD, subtitles, counters) gets the
+// background's candidate flows (the flow is computed at low resolution), so it is warped and shimmers.
+// The static lock below normally needs near-zero flow; with HudGuard it also accepts any flow when the
+// pixel AND its 4 neighbours (1 px away) are unchanged between the two real frames. A moving flat area
+// passes too, but there the unwarped and warped colours are equal. Known miss: a small object that
+// crosses an unchanged background between the two real frames is not drawn at its middle position.
+float MaxRgbDiffAt(float2 uv)
+{
+    const float3 d = abs(Frame0Tex.SampleLevel(Sampler, uv, 0.0f).rgb - Frame1Tex.SampleLevel(Sampler, uv, 0.0f).rgb);
+    return max(d.r, max(d.g, d.b));
+}
+
+bool StaticLockAllowed(float2 uv, float2 dim, float flowSq)
+{
+    if (flowSq < 0.2025f)
+        return true;
+    if (HudGuard <= 0.0f)
+        return false;
+    const float2 ox = float2(1.0f / dim.x, 0.0f);
+    const float2 oy = float2(0.0f, 1.0f / dim.y);
+    const float m = max(max(MaxRgbDiffAt(uv + ox), MaxRgbDiffAt(uv - ox)),
+                        max(MaxRgbDiffAt(uv + oy), MaxRgbDiffAt(uv - oy)));
+    return m < 0.015f;
+}
+
 [numthreads(16, 16, 1)]
 void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
 {
@@ -186,15 +212,21 @@ void CS_LSFG4_Synthesis(uint3 tid : SV_DispatchThreadID)
                              max(dot(fB.xy, fB.xy), dot(fB.zw, fB.zw)));
     bool staticLocked = false;
     [branch]
-    if (ConsistencyWeight > 0.0f && flowSq < 0.2025f)
+    if (ConsistencyWeight > 0.0f && (flowSq < 0.2025f || HudGuard > 0.0f))
     {
         const float4 u0 = Frame0Tex.SampleLevel(Sampler, uv, 0.0f);
         const float4 u1 = Frame1Tex.SampleLevel(Sampler, uv, 0.0f);
         const float3 du = abs(u0.rgb - u1.rgb);
+        [branch]
         if (max(du.r, max(du.g, du.b)) < 0.015f)
         {
-            OutputTex[tid.xy] = lerp(u0, u1, ts);
-            staticLocked = true;
+            // Nested: HLSL does not short-circuit &&, the neighbour fetches must stay conditional.
+            [branch]
+            if (StaticLockAllowed(uv, dim, flowSq))
+            {
+                OutputTex[tid.xy] = lerp(u0, u1, ts);
+                staticLocked = true;
+            }
         }
     }
 
@@ -335,15 +367,20 @@ float4 RunSynthesisFast(uint2 tid_xy, bool use_half_luma)
 
         bool staticLocked = false;
         [branch]
-        if (ConsistencyWeight > 0.0f && flowSq < 0.2025f)
+        if (ConsistencyWeight > 0.0f && (flowSq < 0.2025f || HudGuard > 0.0f))
         {
             const float4 u0 = Frame0Tex.SampleLevel(Sampler, uv, 0.0f);
             const float4 u1 = Frame1Tex.SampleLevel(Sampler, uv, 0.0f);
             const float3 du = abs(u0.rgb - u1.rgb);
+            [branch]
             if (max(du.r, max(du.g, du.b)) < 0.015f)
             {
-                outColor = lerp(u0, u1, ts);
-                staticLocked = true;
+                [branch]
+                if (StaticLockAllowed(uv, dim, flowSq))
+                {
+                    outColor = lerp(u0, u1, ts);
+                    staticLocked = true;
+                }
             }
         }
 
@@ -673,7 +710,11 @@ void RunSynthesisTemporal(uint2 tid_xy, bool select) // writes OutputTex (fxc: n
     const float3 du = abs(u0.rgb - u1.rgb);
     const float duMax = max(du.r, max(du.g, du.b));
     [branch]
-    if (flowSq < 0.2025f && duMax < 0.015f) { OutputTex[tid_xy] = lerp(u0, u1, ts); return; }
+    if (duMax < 0.015f && (flowSq < 0.2025f || HudGuard > 0.0f))
+    {
+        [branch]
+        if (StaticLockAllowed(uv, dim, flowSq)) { OutputTex[tid_xy] = lerp(u0, u1, ts); return; }
+    }
 
     const float4 F[3] = {fA, fB, fC};
     const float2 h = 0.5f / dim;

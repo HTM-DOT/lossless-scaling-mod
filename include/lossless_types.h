@@ -109,7 +109,7 @@ static_assert(sizeof(LS1_CB) == 48, "LS1_CB must match 0x30 bytes in 0x18001dd80
 
 // Extended b1 parameter block injected by LS2Pipeline (CS_LS2_Reconstruct)
 struct alignas(16) LS2ParamsCB {
-    float Sharpness;         // Extra contrast-adaptive sharpening on top of LS1 detail [0..1] (default 0)
+    float Sharpness;         // Hull-limited (RCAS-style) sharpening on top of LS1 detail [0..1] (default 0)
     float DeringingStrength; // Clamp final luma to the local 2x2 input hull [0..1]
     float AntiAliasing;      // Input-resolution morphological AA strength (CS_LS2_EdgeAA) [0..1]
     float DetailStrength;    // Gain applied to the luma detail residual [0..2]
@@ -144,7 +144,7 @@ struct alignas(16) LSFG4ParamsCB {
     float LogitSmoothing;     // Spatial smoothing of candidate confidence [0..1]
     float FlowSmoothing;      // Edge-preserving (bilateral) smoothing of the flow vectors [0..1]
     float PreSmoothed;        // 1.0 when CS_LSFG4_SmoothFlow already filtered t2/t3 this frame
-    float Pad1;
+    float HudGuard;           // >0: unchanged pixels (centre + 4 neighbours) are shown unwarped whatever the flow (static HUD/text)
     float Pad2;
 };
 static_assert(sizeof(LSFG4ParamsCB) == 32, "LSFG4ParamsCB must be 32 bytes");
@@ -213,6 +213,7 @@ struct ModConfig {
     float lsfg4_occlusion_fallback = 0.0f;
     float lsfg4_logit_smoothing = 0.0f; // measured: ~1% gain for 16 extra samples; flow smoothing does the work
     float lsfg4_flow_smoothing = 1.0f;
+    float lsfg4_hud_guard = 0.0f;       // 1: static HUD/text over a moving scene is not warped (neutral 0 = previous behaviour)
     int lsfg4_flow_capture_seconds = 0; // >0: dump one generated frame every N s (debug, no hotkey needed)
     int lsfg4_flow_capture_max = 40;    // timed captures per game (FlowCaptureMax)
     int lsfg4_flow_capture_burst = 1;   // 2: also hold back f3, so the (f0, f2) pair is dumped as fNN_prev_ (temporal truth)
