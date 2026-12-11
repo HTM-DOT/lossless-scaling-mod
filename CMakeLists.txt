@@ -101,6 +101,14 @@ if(NOT MSVC)
     target_link_options(ls2_lsfg4_bench PRIVATE -static -municode)
 endif()
 
+# LS3 hardware GPU timer + headless --eval-dir sequence runner (real LS1 chain + mod pipelines).
+add_executable(ls3_bench tools/bench/ls3_bench.cpp)
+target_compile_definitions(ls3_bench PRIVATE UNICODE _UNICODE)
+target_link_libraries(ls3_bench PRIVATE ls2_lsfg4_core d3d11 dxgi d3dcompiler)
+if(NOT MSVC)
+    target_link_options(ls3_bench PRIVATE -static -municode)
+endif()
+
 # Unit & D3D11 WARP headless verification suite
 enable_testing()
 
