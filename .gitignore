@@ -1,3 +1,7 @@
 build/
 bin/
 obj/
+
+__pycache__/
+graphify-out/
+*.zip

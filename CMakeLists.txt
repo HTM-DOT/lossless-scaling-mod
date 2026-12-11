@@ -13,6 +13,7 @@ endif()
 add_library(ls2_lsfg4_core STATIC
     src/mod_hooks.cpp
     src/ls2_pipeline.cpp
+    src/ls3_pipeline.cpp
     src/lsfg4_pipeline.cpp
     src/capture_opt.cpp
     src/telemetry.cpp
@@ -123,6 +124,14 @@ if(NOT MSVC)
 endif()
 
 add_test(NAME ls2_lsfg4_core_tests COMMAND ls2_lsfg4_tests)
+
+# LS3 suite in its own binary (spec Gate 2): test_mod_core.cpp stays untouched.
+add_executable(ls3_tests tests/test_ls3.cpp)
+target_link_libraries(ls3_tests PRIVATE ls2_lsfg4_core)
+if(NOT MSVC)
+    target_link_options(ls3_tests PRIVATE -static)
+endif()
+add_test(NAME ls3_tests COMMAND ls3_tests)
 
 # ---- Managed UI startup hook (LS2 / LSFG 4 as separate, first-listed options) ----
 find_program(DOTNET_EXE dotnet)
