@@ -220,21 +220,25 @@ float3 HistDecode(float3 h) { return HdrMode() == 0u ? h * h : h; }
 float3 OklabToSdrLinear(float3 lab)
 {
     lab.x = saturate(lab.x);
-    const float3 rgb = OklabToLinear(lab);
-    if (all(rgb >= -1e-4f) && all(rgb <= 1.0001f))
-        return saturate(rgb);
-    float lo = 0.0f, hi = 1.0f;
-    [unroll]
-    for (uint i = 0u; i < 6u; ++i)
+    float3 rgb = OklabToLinear(lab);
+    // Single exit (no early return): fxc's flow analysis flags early returns here as X4000.
+    [branch]
+    if (any(rgb < -1e-4f) || any(rgb > 1.0001f))
     {
-        const float mid = 0.5f * (lo + hi);
-        const float3 c = OklabToLinear(float3(lab.x, lab.yz * mid));
-        if (all(c >= 0.0f) && all(c <= 1.0f))
-            lo = mid;
-        else
-            hi = mid;
+        float lo = 0.0f, hi = 1.0f;
+        [unroll]
+        for (uint i = 0u; i < 6u; ++i)
+        {
+            const float mid = 0.5f * (lo + hi);
+            const float3 c = OklabToLinear(float3(lab.x, lab.yz * mid));
+            if (all(c >= 0.0f) && all(c <= 1.0f))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        rgb = OklabToLinear(float3(lab.x, lab.yz * lo));
     }
-    return saturate(OklabToLinear(float3(lab.x, lab.yz * lo)));
+    return saturate(rgb);
 }
 
 // Subtle mid-tone, mid-chroma recovery: neutral on greys, saturated primaries, black and white.
@@ -1058,12 +1062,13 @@ float3 ClipTowardMean(float3 h, float3 mean, float3 ext)
 float3 FinishOutput(float3 lab, uint2 outXy, float3 negResidual)
 {
     lab = ApplyChromaClarity(lab);
+    float3 o;
+    [branch]
     if (HdrMode() == 0u)
-    {
-        const float3 srgb = LinearToSrgb(OklabToSdrLinear(lab));
-        return DitherSdr(srgb, outXy);
-    }
-    return PerceptualToOutput(TsrLinearToPerceptual(OklabToLinear(lab))) + negResidual;
+        o = DitherSdr(LinearToSrgb(OklabToSdrLinear(lab)), outXy);
+    else
+        o = PerceptualToOutput(TsrLinearToPerceptual(OklabToLinear(lab))) + negResidual;
+    return o;
 }
 
 [numthreads(16, 16, 1)]
@@ -1206,7 +1211,11 @@ void CS_LS3_ContinuousReconstructTSR(uint3 tid : SV_DispatchThreadID, uint gidx 
             const float3 mean = m1 * (1.0f / 9.0f);
             const float3 sigma = sqrt(max(m2 * (1.0f / 9.0f) - mean * mean, 0.0f));
             const float gamma = real ? lerp(0.65f, 1.15f, conf) : 0.5f;
-            const float3 clipped = ClipTowardMean(hLab, mean, gamma * sigma + float3(0.004f, 0.002f, 0.002f));
+            // The box always contains this frame's own sample: a static detail the 3x3 statistics
+            // can't explain (sharp edge, HUD text) is kept instead of being pulled toward the mean,
+            // so real and generated frames converge to the same image (no shimmer between them).
+            const float3 ext = max(gamma * sigma + float3(0.004f, 0.002f, 0.002f), abs(lab - mean));
+            const float3 clipped = ClipTowardMean(hLab, mean, ext);
             lab = lerp(lab, clipped, saturate(strength * conf));
         }
     }

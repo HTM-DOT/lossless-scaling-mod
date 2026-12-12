@@ -248,6 +248,60 @@ void StrictCompileCheck(const std::wstring& sdir) {
                                               code.GetAddressOf(), err.GetAddressOf());
         std::printf("# strict compile %s: %s%s\n", e, SUCCEEDED(hr) ? "OK" : "FAILED ",
                     SUCCEEDED(hr) ? "" : (err ? static_cast<const char*>(err->GetBufferPointer()) : "?"));
+        // Register footprint of the build the mod actually runs (no warnings-as-errors).
+        ComPtr<ID3DBlob> rc, re, dis;
+        if (FAILED(D3DCompileFromFile(file.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, e, "cs_5_0",
+                                      D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, rc.GetAddressOf(), re.GetAddressOf())) ||
+            FAILED(D3DDisassemble(rc->GetBufferPointer(), rc->GetBufferSize(), 0, nullptr, dis.GetAddressOf())))
+            continue;
+        const std::string asm_text(static_cast<const char*>(dis->GetBufferPointer()), dis->GetBufferSize());
+        unsigned temps = 0, indexable = 0, tgsm = 0, n = 0, stride = 0, count = 0;
+        for (size_t at = 0; (at = asm_text.find("dcl_", at)) != std::string::npos; ++at) {
+            const char* l = asm_text.c_str() + at;
+            if (std::sscanf(l, "dcl_temps %u", &n) == 1) temps = n;
+            else if (std::sscanf(l, "dcl_indexableTemp x%*u[%u]", &n) == 1) indexable += n;
+            else if (std::sscanf(l, "dcl_tgsm_structured g%*u, %u, %u", &stride, &count) == 2) tgsm += stride * count;
+            else if (std::sscanf(l, "dcl_tgsm_raw g%*u, %u", &n) == 1) tgsm += n;
+        }
+        std::printf("# registers %s: temps=%u indexable=%u groupshared_bytes=%u\n", e, temps, indexable, tgsm);
+    }
+}
+
+// Median GPU ms of each LS3 pass of one `frame` (A0, A1, ContextNet, B, C; a skipped pass reads 0).
+// `before` runs untimed ahead of every timed frame (e.g. the LSFG sub-frame hint).
+void PassTimes(Gpu& g, lsmod::LS3Pipeline* p, const std::function<void()>& before,
+               const std::function<void()>& frame, double out[5], int runs = 50) {
+    for (int i = 0; i < 5; ++i) out[i] = -1.0;
+    D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, qt{D3D11_QUERY_TIMESTAMP, 0};
+    for (int i = 0; i < 10; ++i) { before(); frame(); }
+    std::vector<double> v[5];
+    for (int r = 0; r < runs; ++r) {
+        ComPtr<ID3D11Query> dj, q[6];
+        ID3D11Query* raw[6];
+        g.dev->CreateQuery(&qd, dj.GetAddressOf());
+        for (int i = 0; i < 6; ++i) { g.dev->CreateQuery(&qt, q[i].GetAddressOf()); raw[i] = q[i].Get(); }
+        before();
+        g.ctx->Begin(dj.Get());
+        p->SetPassTimestampsForTesting(raw);
+        frame();
+        p->SetPassTimestampsForTesting(nullptr);
+        g.ctx->End(dj.Get());
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dd{};
+        while (g.ctx->GetData(dj.Get(), &dd, sizeof(dd), 0) == S_FALSE) {}
+        UINT64 t[6] = {};
+        bool ok = !dd.Disjoint && dd.Frequency;
+        for (int i = 0; i < 6 && ok; ++i) {
+            HRESULT hr = S_FALSE;
+            for (int spin = 0; spin < 10000000 && hr == S_FALSE; ++spin) hr = g.ctx->GetData(q[i].Get(), &t[i], sizeof(t[i]), 0);
+            ok = hr == S_OK;
+        }
+        if (!ok) continue; // frame fell back to neutral bilinear: no pass timestamps
+        for (int i = 0; i < 5; ++i) v[i].push_back(double(t[i + 1] - t[i]) * 1000.0 / double(dd.Frequency));
+    }
+    for (int i = 0; i < 5; ++i) {
+        if (v[i].empty()) continue;
+        std::sort(v[i].begin(), v[i].end());
+        out[i] = v[i][v[i].size() / 2];
     }
 }
 
@@ -381,6 +435,7 @@ int BenchMode(HMODULE ori, const std::wstring& sdir, const std::vector<uint32_t>
     // LS3 *_ms = real frame (A0 + A1 + B + C, history write); *_X2_ms = mean of one LSFG sub-frame (B + C,
     // read-only history) and one real frame, i.e. the per-presented-frame cost under LSFG X2.
     std::printf("Adapter,InRes,OutRes,LS1_ms,LS2_ms,LS3_Eco_ms,LS3_Ultra_ms,LS3_Eco_X2_ms,LS3_Ultra_X2_ms\n");
+    std::vector<std::string> pass_rows;
     for (Gpu& g : devs) {
         for (size_t s = 0; s + 3 < sizes.size(); s += 4) {
             const uint32_t iw = sizes[s], ih = sizes[s + 1], ow = sizes[s + 2], oh = sizes[s + 3];
@@ -400,12 +455,25 @@ int BenchMode(HMODULE ori, const std::wstring& sdir, const std::vector<uint32_t>
                         rig.Frame(m.ic);
                         rig.Frame(m.ic);
                     });
+                    double real_p[5], sub_p[5];
+                    PassTimes(g, p, [] {}, [&] { rig.Frame(m.ic); }, real_p);
+                    PassTimes(g, p, [&] { rig.Frame(m.ic); p->NoteSynthesisDispatch(true); }, [&] { rig.Frame(m.ic); }, sub_p);
+                    for (int f = 0; f < 2; ++f) {
+                        const double* t = f ? sub_p : real_p;
+                        char row[256];
+                        std::snprintf(row, sizeof(row), "%ls,%ux%u,%ux%u,%s,%s,%.3f,%.3f,%.3f,%.3f,%.3f", g.name.c_str(),
+                                      iw, ih, ow, oh, k == 2 ? "Eco" : "Ultra", f ? "sub" : "real", t[0], t[1], t[2], t[3], t[4]);
+                        pass_rows.push_back(row);
+                    }
                 }
             }
             std::printf("%ls,%ux%u,%ux%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", g.name.c_str(), iw, ih, ow, oh, ms[0], ms[1],
                         ms[2], ms[3], ms[4], ms[5]);
         }
     }
+    // Per-pass split of the LS3 rows above (median of each pass, so the sum can differ slightly).
+    std::printf("\nAdapter,InRes,OutRes,Tier,Frame,A0_Coarse_ms,A1_Motion_ms,ContextNet_ms,B_Kernel_ms,C_Reconstruct_ms\n");
+    for (const std::string& r : pass_rows) std::printf("%s\n", r.c_str());
     return 0;
 }
 

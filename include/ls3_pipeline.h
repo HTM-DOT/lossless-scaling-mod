@@ -88,6 +88,9 @@ public:
     void ForceLateFailureForTesting(bool fail);
     // Replaces the loaded weight pack (nullptr = none) on the current device.
     bool SetWeightsForTesting(const Ls3WeightPack* pack);
+    // Bench only: timestamp queries ended before A0 and after A0, A1, ContextNet, B and C of the
+    // next full frames (null entries and skipped passes are not ended). nullptr turns it off.
+    void SetPassTimestampsForTesting(ID3D11Query* const* q6);
 
 private:
     struct Tex {
@@ -124,6 +127,7 @@ private:
     bool last_synth_ = false;
     uint32_t last_flags_ = 0;
     bool force_late_failure_ = false;
+    ID3D11Query* pass_ts_[6] = {};
     uint8_t frame_preset_ = 0;
     uint32_t frame_index_ = 0;
     uint32_t res_w_ = 0;

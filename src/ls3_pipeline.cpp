@@ -311,6 +311,11 @@ void LS3Pipeline::SetConfigForTesting(const Ls3Config& config) {
     history_valid_ = false;
 }
 
+void LS3Pipeline::SetPassTimestampsForTesting(ID3D11Query* const* q6) {
+    std::lock_guard lock(mutex_);
+    for (int i = 0; i < 6; ++i) pass_ts_[i] = q6 ? q6[i] : nullptr;
+}
+
 void LS3Pipeline::ForceLateFailureForTesting(bool fail) {
     std::lock_guard lock(mutex_);
     force_late_failure_ = fail;
@@ -496,29 +501,37 @@ bool LS3Pipeline::TryInterceptDispatch(ID3D11DeviceContext* ctx, const TrackedSh
         const uint32_t prev = idx_ ^ 1u;
         const uint32_t hw = (w + 1u) / 2u, hh = (h + 1u) / 2u;
         const bool run_motion = !synth && hist_ok;
+        auto mark = [&](int i) { if (pass_ts_[i]) ctx->End(pass_ts_[i]); };
+        mark(0);
         if (run_motion) {
             bind({{6, coarse_[prev].srv.Get()}}, {coarse_[cur].uav.Get()});
             ctx->CSSetShader(cs_coarse_.Get(), nullptr, 0);
             CallOrigDispatch(ctx, ((w + 3u) / 4u + 15u) / 16u, ((h + 3u) / 4u + 15u) / 16u, 1u);
+            mark(1);
 
             bind({{7, coarse_[cur].srv.Get()}, {8, half_[prev].srv.Get()}, {9, motion_[prev].srv.Get()}},
                  {half_[cur].uav.Get(), motion_[cur].uav.Get()});
             ctx->CSSetShader(cs_motion_.Get(), nullptr, 0);
             CallOrigDispatch(ctx, (hw + 15u) / 16u, (hh + 15u) / 16u, 1u);
+            mark(2);
         }
+        if (!run_motion) { mark(1); mark(2); } // skipped passes: zero-length, every query is ended
         if (neural) {
             bind({}, {context_[0].uav.Get(), context_[1].uav.Get(), ultra ? context_[2].uav.Get() : nullptr,
                       ultra ? context_[3].uav.Get() : nullptr});
             ctx->CSSetShader(cs_context_.Get(), nullptr, 0);
             CallOrigDispatch(ctx, (hw + 15u) / 16u, (hh + 15u) / 16u, 1u);
+            mark(3);
             bind({{10, context_[0].srv.Get()}, {11, context_[1].srv.Get()}, {12, context_[2].srv.Get()},
                   {13, context_[3].srv.Get()}},
                  {kf0_uav_.Get(), kf1_uav_.Get()});
         } else {
+            mark(3);
             bind({}, {kf0_uav_.Get(), kf1_uav_.Get()});
         }
         ctx->CSSetShader(cs_predict_.Get(), nullptr, 0);
         CallOrigDispatch(ctx, (w + 15u) / 16u, (h + 15u) / 16u, 1u);
+        mark(4);
 
         // Pass C: motion and history of the last real frame (this frame's on a real frame).
         const uint32_t mot = run_motion ? cur : last_real_idx();
@@ -528,6 +541,7 @@ bool LS3Pipeline::TryInterceptDispatch(ID3D11DeviceContext* ctx, const TrackedSh
              {orig_uav[0], run_motion ? hist_[cur].uav.Get() : nullptr});
         ctx->CSSetShader(cs_reconstruct_.Get(), nullptr, 0);
         CallOrigDispatch(ctx, tg_x, tg_y, tg_z);
+        mark(5);
 
         if (run_motion) {
             idx_ ^= 1u;
