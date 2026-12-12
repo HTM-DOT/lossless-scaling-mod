@@ -50,6 +50,11 @@ bool LS3Pipeline::InitializeDevice(ID3D11Device* device, const std::wstring& sha
     return InitializeDeviceUnlocked(device);
 }
 
+void LS3Pipeline::SetShaderDirectory(const std::wstring& shader_dir) {
+    std::lock_guard lock(mutex_);
+    shader_dir_ = shader_dir;
+}
+
 bool LS3Pipeline::InitializeDeviceUnlocked(ID3D11Device* device) {
     ShutdownUnlocked();
     device_ = device;

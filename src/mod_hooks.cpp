@@ -1133,8 +1133,9 @@ bool ModHooks::AttachToDevice(ID3D11Device* device, ID3D11DeviceContext* context
         ls2_->InitializeDevice(device, config_.shader_directory);
     }
     if (config_.Ls3Possible() && ls3_) {
-        ScopedFlag guard(t_in_internal_d3d);
-        ls3_->InitializeDevice(device, config_.shader_directory);
+        // Lazy: every D3D11CreateDevice used to rebuild LS3 here, and the next P1 on the real device
+        // rebuilt it again (55 rebuilds in one game session). LS3 now builds on its dispatching device.
+        ls3_->SetShaderDirectory(config_.shader_directory);
     }
     if (config_.Lsfg4Possible() && lsfg4_) {
         ScopedFlag guard(t_in_internal_d3d);

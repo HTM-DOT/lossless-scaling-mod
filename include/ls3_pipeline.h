@@ -44,6 +44,9 @@ public:
     explicit LS3Pipeline(const Ls3Config& config = {});
 
     bool InitializeDevice(ID3D11Device* device, const std::wstring& shader_dir);
+    // Records the shader directory only. Shaders and textures are then built on the first LS1 P1 of the
+    // device that actually dispatches it, so a device Lossless.dll merely creates never rebuilds them.
+    void SetShaderDirectory(const std::wstring& shader_dir);
     void OnResize();
     void Shutdown();
 

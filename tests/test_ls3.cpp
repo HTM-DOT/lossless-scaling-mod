@@ -903,6 +903,28 @@ void TestLs3RoutingSkipsLs2() {
 
 } // namespace
 
+// A device that Lossless.dll creates but never dispatches LS1 on must not rebuild LS3 (in-game hitches).
+void TestLs3LazyDeviceBinding(Env& env) {
+    ID3D11DeviceContext* ctx = env.ctx.Get();
+    Rig rig;
+    rig.Setup(env.dev.Get(), env.ori, 147, TestPattern(32, 32));
+    rig.cb = [&] { lsmod::LS1_CB cb{32, 32, 32, 32, 0, 0, 0, 0, 64, 64, 0, 0}; return MakeCb(env.dev.Get(), &cb, sizeof(cb)); }();
+    rig.out = MakeOutF32(env.dev.Get(), 64, 64);
+
+    lsmod::LS3Pipeline lazy;
+    lazy.SetShaderDirectory(LSMOD_DEFAULT_SHADER_DIR);
+    CHECK(!lazy.IsReady(), "SetShaderDirectory must not compile anything");
+    rig.RunAll(ctx, &lazy);
+    CHECK(lazy.IsReady() && lazy.LastFrameSkippedLs1(), "first P1 on the dispatching device builds LS3");
+    ID3D11Texture2D* kf0 = lazy.KernelField0ForTesting();
+
+    lazy.SetShaderDirectory(LSMOD_DEFAULT_SHADER_DIR); // what AttachToDevice now does for each new device
+    rig.RunAll(ctx, &lazy);
+    CHECK(lazy.LastFrameSkippedLs1() && !lazy.LastFrameUsedNeutral(), "LS3 keeps running after another device appears");
+    CHECK(lazy.KernelField0ForTesting() == kf0, "a new device must not rebuild LS3's textures");
+    std::puts("[PASS] TestLs3LazyDeviceBinding");
+}
+
 int main() {
     {
         wchar_t tmp[MAX_PATH]{};
@@ -928,6 +950,7 @@ int main() {
         TestLs3HdrOddSizes(env);
         TestLs3StateRestore(env);
         TestLs3QualityVsGroundTruth(env);
+        TestLs3LazyDeviceBinding(env);
         FreeLibrary(env.ori);
     } else if (env.dev) {
         std::puts("[SKIP] LS3 tests need the real LS1 shaders (Steam original Lossless.dll not found)");
