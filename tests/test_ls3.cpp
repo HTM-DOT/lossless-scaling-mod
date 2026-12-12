@@ -161,10 +161,10 @@ ComPtr<ID3D11SamplerState> MakeLinearSampler(ID3D11Device* dev) {
 }
 
 void ClearCsState(ID3D11DeviceContext* ctx) {
-    ID3D11ShaderResourceView* srvs[8] = {};
-    ID3D11UnorderedAccessView* uavs[2] = {};
-    ctx->CSSetShaderResources(0, 8, srvs);
-    ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    ID3D11ShaderResourceView* srvs[14] = {};
+    ID3D11UnorderedAccessView* uavs[6] = {};
+    ctx->CSSetShaderResources(0, 14, srvs);
+    ctx->CSSetUnorderedAccessViews(0, 6, uavs, nullptr);
 }
 
 lsmod::TrackedShader Tracked(uint16_t id) {
@@ -504,52 +504,62 @@ void TestLs3StateRestore(Env& env) {
     std::vector<uint32_t> px = TestPattern(32, 32);
     Tex in = MakeRgba8(dev, 32, 32, px);
     Tex out = MakeOutF32(dev, 64, 64);
-    Tex extra_u = MakeOutF32(dev, 8, 8);
-    Tex srv_dummy[6];
+    Tex extra_u[5];
+    for (auto& t : extra_u) t = MakeOutF32(dev, 8, 8);
+    Tex srv_dummy[12];
     for (auto& t : srv_dummy) t = MakeRgba8(dev, 32, 32, px);
     lsmod::LS1_CB cb{32, 32, 32, 32, 0, 0, 0, 0, 64, 64, 0, 0};
     ComPtr<ID3D11Buffer> b0 = MakeCb(dev, &cb, sizeof(cb));
     ComPtr<ID3D11Buffer> b1 = MakeCb(dev, &cb, sizeof(cb));
     ComPtr<ID3D11Buffer> b2 = MakeCb(dev, &cb, sizeof(cb));
+    ComPtr<ID3D11SamplerState> s0 = MakeLinearSampler(dev), s1 = MakeLinearSampler(dev);
     ComPtr<ID3D11ComputeShader> orig_cs = RealCs(dev, env.ori, 146);
+    constexpr int kT = 14, kU = 6;
 
-    for (int null_extra = 0; null_extra < 2; ++null_extra) {
+    // Real frame, then a generated frame (B + C only), each with live and with null extra slots.
+    for (int run = 0; run < 4; ++run) {
+        const bool null_extra = (run & 1) != 0;
         ClearCsState(ctx);
         ID3D11ShaderResourceView* p1[] = {in.srv.Get()};
         ctx->CSSetShaderResources(0, 1, p1);
+        if (run >= 2) ls3->NoteSynthesisDispatch(true);
         ls3->TryInterceptDispatch(ctx, Tracked(147), 2, 2, 1);
 
-        ID3D11ShaderResourceView* t[8] = {nullptr, in.srv.Get()};
-        for (int i = 2; i < 8; ++i) t[i] = null_extra ? nullptr : srv_dummy[i - 2].srv.Get();
-        ID3D11UnorderedAccessView* u[2] = {out.uav.Get(), null_extra ? nullptr : extra_u.uav.Get()};
+        ID3D11ShaderResourceView* t[kT] = {nullptr, in.srv.Get()};
+        for (int i = 2; i < kT; ++i) t[i] = null_extra ? nullptr : srv_dummy[i - 2].srv.Get();
+        ID3D11UnorderedAccessView* u[kU] = {out.uav.Get()};
+        for (int i = 1; i < kU; ++i) u[i] = null_extra ? nullptr : extra_u[i - 1].uav.Get();
         ID3D11Buffer* b[3] = {b0.Get(), null_extra ? nullptr : b1.Get(), null_extra ? nullptr : b2.Get()};
-        ctx->CSSetShaderResources(0, 8, t);
-        ctx->CSSetUnorderedAccessViews(0, 2, u, nullptr);
+        ID3D11SamplerState* s[2] = {null_extra ? nullptr : s0.Get(), null_extra ? nullptr : s1.Get()}; // LS may leave s0 null
+        ctx->CSSetShaderResources(0, kT, t);
+        ctx->CSSetUnorderedAccessViews(0, kU, u, nullptr);
         ctx->CSSetConstantBuffers(0, 3, b);
-        ID3D11SamplerState* null_s[] = {nullptr};
-        ctx->CSSetSamplers(0, 1, null_s); // LS may leave s0 null
+        ctx->CSSetSamplers(0, 2, s);
         ctx->CSSetShader(orig_cs.Get(), nullptr, 0);
         CHECK(ls3->TryInterceptDispatch(ctx, Tracked(146), 4, 4, 1), "146 replaced");
+        CHECK(ls3->LastFrameWasSynthetic() == (run >= 2), "frame classification");
 
         ComPtr<ID3D11ComputeShader> cs_now;
         ctx->CSGetShader(cs_now.GetAddressOf(), nullptr, nullptr);
-        ID3D11ShaderResourceView* t_now[8] = {};
-        ctx->CSGetShaderResources(0, 8, t_now);
-        ID3D11UnorderedAccessView* u_now[2] = {};
-        ctx->CSGetUnorderedAccessViews(0, 2, u_now);
+        ID3D11ShaderResourceView* t_now[kT] = {};
+        ctx->CSGetShaderResources(0, kT, t_now);
+        ID3D11UnorderedAccessView* u_now[kU] = {};
+        ctx->CSGetUnorderedAccessViews(0, kU, u_now);
         ID3D11Buffer* b_now[3] = {};
         ctx->CSGetConstantBuffers(0, 3, b_now);
-        ID3D11SamplerState* s_now = nullptr;
-        ctx->CSGetSamplers(0, 1, &s_now);
-        bool same = cs_now.Get() == orig_cs.Get() && s_now == nullptr;
-        for (int i = 0; i < 8; ++i) same = same && t_now[i] == t[i];
-        for (int i = 0; i < 2; ++i) same = same && u_now[i] == u[i];
+        ID3D11SamplerState* s_now[2] = {};
+        ctx->CSGetSamplers(0, 2, s_now);
+        bool same = cs_now.Get() == orig_cs.Get();
+        for (int i = 0; i < kT; ++i) same = same && t_now[i] == t[i];
+        for (int i = 0; i < kU; ++i) same = same && u_now[i] == u[i];
         for (int i = 0; i < 3; ++i) same = same && b_now[i] == b[i];
-        for (auto* p : t_now) if (p) p->Release();
-        for (auto* p : u_now) if (p) p->Release();
-        for (auto* p : b_now) if (p) p->Release();
-        if (s_now) s_now->Release();
-        CHECK(same, null_extra ? "LS3 must restore null CS slots" : "LS3 must restore every CS slot it touched");
+        for (int i = 0; i < 2; ++i) same = same && s_now[i] == s[i];
+        for (auto* q : t_now) if (q) q->Release();
+        for (auto* q : u_now) if (q) q->Release();
+        for (auto* q : b_now) if (q) q->Release();
+        for (auto* q : s_now) if (q) q->Release();
+        CHECK(same, null_extra ? "LS3 must restore null CS slots (t0..t13, u0..u5, b0..b2, s0..s1)"
+                               : "LS3 must restore every CS slot it touched (t0..t13, u0..u5, b0..b2, s0..s1)");
     }
     ClearCsState(ctx);
     std::puts("[PASS] TestLs3StateRestore");
@@ -925,6 +935,264 @@ void TestLs3LazyDeviceBinding(Env& env) {
     std::puts("[PASS] TestLs3LazyDeviceBinding");
 }
 
+// ---------------------------------------------------------------------------------------------
+// Block 2 / Block 3 gates: dual-rate history, adaptive guard, temporal seams, weight packs
+// ---------------------------------------------------------------------------------------------
+
+// Generated frames read history but never write it; a sub-frame never creates it.
+void TestLs3DualRateSyntheticIsolation(Env& env) {
+    ID3D11Device* dev = env.dev.Get();
+    ID3D11DeviceContext* ctx = env.ctx.Get();
+    Rig rig;
+    rig.Setup(dev, env.ori, 147, TestPattern(32, 32));
+    rig.out = MakeOutF32(dev, 64, 64);
+    lsmod::LS1_CB cb{32, 32, 32, 32, 0, 0, 0, 0, 64, 64, 0, 0};
+    rig.cb = MakeCb(dev, &cb, sizeof(cb));
+
+    auto fresh = MakeLs3(env);
+    fresh->NoteSynthesisDispatch(true);
+    rig.RunAll(ctx, fresh.get());
+    CHECK(fresh->LastFrameWasSynthetic(), "a 256 hint before P1 marks the frame as generated");
+    CHECK(fresh->HistoryForTesting() == nullptr, "a generated frame must never create history");
+    CHECK((fresh->LastModeFlags() & lsmod::kLs3FlagResetHistory) != 0, "no history yet: reset flag");
+    CHECK(AllFinite(ReadbackF32(dev, ctx, rig.out.tex.Get())), "generated frame without history is finite");
+
+    auto ls3 = MakeLs3(env);
+    rig.RunAll(ctx, ls3.get());
+    CHECK(!ls3->LastFrameWasSynthetic() && (ls3->LastModeFlags() & lsmod::kLs3FlagReal), "real frame");
+    CHECK(ls3->HistoryForTesting() != nullptr, "a real frame creates history");
+    rig.RunAll(ctx, ls3.get());
+    CHECK((ls3->LastModeFlags() & lsmod::kLs3FlagResetHistory) == 0, "second real frame reuses history");
+    CHECK((ls3->LastModeFlags() & lsmod::kLs3FlagHistory) != 0, "history bound");
+    if (!ls3->HistoryForTesting()) return;
+    const auto hist_before = ReadbackRaw(dev, ctx, ls3->HistoryForTesting(), 4);
+    const auto real_out = ReadbackF32(dev, ctx, rig.out.tex.Get());
+
+    for (int k = 0; k < 3; ++k) {
+        ls3->NoteSynthesisDispatch(true);
+        rig.RunAll(ctx, ls3.get());
+        CHECK(ls3->LastFrameWasSynthetic() && !(ls3->LastModeFlags() & lsmod::kLs3FlagReal), "generated frame");
+        const uint32_t phase = ls3->LastModeFlags() >> 8;
+        CHECK(phase > 0 && phase < 255, "generated frame carries a phase in (0,1)");
+        CHECK(ls3->HistoryForTesting() && ReadbackRaw(dev, ctx, ls3->HistoryForTesting(), 4) == hist_before,
+              "a generated frame must not write history");
+    }
+    const auto synth_out = ReadbackF32(dev, ctx, rig.out.tex.Get());
+    CHECK(AllFinite(synth_out), "generated frame output finite");
+    std::printf("       generated vs real frame on a static scene: max |diff| = %.4f\n", MaxAbsDiff(synth_out, real_out));
+    CHECK(MaxAbsDiff(synth_out, real_out) < 0.05f, "static scene: generated frame matches the real one");
+
+    rig.RunAll(ctx, ls3.get());
+    CHECK(!ls3->LastFrameWasSynthetic(), "real frame after the generated ones");
+    CHECK((ls3->LastModeFlags() & lsmod::kLs3FlagResetHistory) == 0, "history survives generated frames");
+    std::puts("[PASS] TestLs3DualRateSyntheticIsolation");
+}
+
+// LSFG Adaptive generating every frame: after 4 generated frames in a row LS3 drops to pure
+// spatial, and the next real frame restarts history instead of resuming from a stale one.
+void TestLs3AdaptiveSynthGuard(Env& env) {
+    ID3D11Device* dev = env.dev.Get();
+    ID3D11DeviceContext* ctx = env.ctx.Get();
+    Rig rig;
+    rig.Setup(dev, env.ori, 147, TestPattern(32, 32));
+    rig.out = MakeOutF32(dev, 64, 64);
+    lsmod::LS1_CB cb{32, 32, 32, 32, 0, 0, 0, 0, 64, 64, 0, 0};
+    rig.cb = MakeCb(dev, &cb, sizeof(cb));
+    auto ls3 = MakeLs3(env);
+    lsmod::Ls3Config spatial_cfg;
+    spatial_cfg.temporal_strength = 0.0f;
+    spatial_cfg.anti_pump_strength = 0.0f;
+    auto spatial = MakeLs3(env, spatial_cfg);
+
+    rig.RunAll(ctx, ls3.get());
+    rig.RunAll(ctx, ls3.get());
+    for (int k = 0; k < 3; ++k) { ls3->NoteSynthesisDispatch(true); rig.RunAll(ctx, ls3.get()); }
+    rig.RunAll(ctx, ls3.get());
+    CHECK((ls3->LastModeFlags() & lsmod::kLs3FlagResetHistory) == 0, "3 generated frames: history kept");
+
+    for (int k = 0; k < 6; ++k) { ls3->NoteSynthesisDispatch(true); rig.RunAll(ctx, ls3.get()); }
+    const auto guarded = ReadbackF32(dev, ctx, rig.out.tex.Get());
+    rig.RunAll(ctx, spatial.get());
+    const auto pure = ReadbackF32(dev, ctx, rig.out.tex.Get());
+    std::printf("       adaptive guard vs pure spatial: max |diff| = %.5f\n", MaxAbsDiff(guarded, pure));
+    CHECK(MaxAbsDiff(guarded, pure) < 2.0f / 255.0f, "guarded generated frames must be pure spatial");
+    rig.RunAll(ctx, ls3.get());
+    CHECK((ls3->LastModeFlags() & lsmod::kLs3FlagResetHistory) != 0, "leaving the guard restarts history");
+
+    // Hints with no upscaled frame after them must not pile up past the cap.
+    for (int k = 0; k < 50; ++k) ls3->NoteSynthesisDispatch(false);
+    int synth_frames = 0;
+    for (int k = 0; k < 12; ++k) { rig.RunAll(ctx, ls3.get()); synth_frames += ls3->LastFrameWasSynthetic() ? 1 : 0; }
+    CHECK(synth_frames <= 8, "stale generated-frame hints are capped");
+    std::puts("[PASS] TestLs3AdaptiveSynthGuard");
+}
+
+// Temporal path: flat colours stay flat (no 16x16 tile grid), black and white stay exact, a ramp
+// stays seam-free after several frames of history.
+void TestLs3GridSeamFreeAndFlatBlackSafe(Env& env) {
+    ID3D11Device* dev = env.dev.Get();
+    ID3D11DeviceContext* ctx = env.ctx.Get();
+    constexpr uint32_t W = 40, H = 40, OW = 60, OH = 60;
+    lsmod::LS1_CB cb{W, H, W, H, 0, 0, 0, 0, OW, OH, 0, 0};
+    const uint32_t flats[3] = {0xFF000000u, 0xFFFFFFFFu, 0xFF2080C0u};
+    for (int scene = 0; scene < 4; ++scene) {
+        std::vector<uint32_t> px(W * H);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const uint32_t v = (x * 3 + y * 2) * 255u / ((W - 1) * 3 + (H - 1) * 2);
+                px[y * W + x] = scene < 3 ? flats[scene] : (255u << 24) | (v << 16) | (((v * 3) / 4) << 8) | v;
+            }
+        Rig rig;
+        rig.in_w = W; rig.in_h = H; rig.out_w = OW; rig.out_h = OH;
+        rig.Setup(dev, env.ori, 147, px);
+        rig.out = MakeOutF32(dev, OW, OH);
+        rig.cb = MakeCb(dev, &cb, sizeof(cb));
+        auto ls3 = MakeLs3(env);
+        float worst_flat = 0.0f, worst_jump = 0.0f;
+        bool finite = true;
+        for (int f = 0; f < 6; ++f) {
+            if (f == 2 || f == 4) ls3->NoteSynthesisDispatch(true);
+            rig.RunAll(ctx, ls3.get());
+            const auto img = ReadbackF32(dev, ctx, rig.out.tex.Get());
+            finite = finite && AllFinite(img);
+            if (scene < 3) {
+                const float ref[3] = {(flats[scene] & 0xFF) / 255.0f, ((flats[scene] >> 8) & 0xFF) / 255.0f,
+                                      ((flats[scene] >> 16) & 0xFF) / 255.0f};
+                for (size_t i = 0; i < img.size(); i += 4)
+                    for (int c = 0; c < 3; ++c) worst_flat = std::max(worst_flat, std::fabs(img[i + c] - ref[c]));
+            } else {
+                for (uint32_t y = 0; y < OH; ++y)
+                    for (uint32_t x = 0; x + 1 < OW; ++x)
+                        worst_jump = std::max(worst_jump, std::fabs(img[(y * OW + x + 1) * 4] - img[(y * OW + x) * 4]));
+                for (uint32_t y = 0; y + 1 < OH; ++y)
+                    for (uint32_t x = 0; x < OW; ++x)
+                        worst_jump = std::max(worst_jump, std::fabs(img[((y + 1) * OW + x) * 4] - img[(y * OW + x) * 4]));
+            }
+        }
+        CHECK(finite, "temporal output must be finite");
+        if (scene == 0) {
+            CHECK(worst_flat == 0.0f, "pure black must stay exactly black over real and generated frames");
+        } else if (scene == 1) {
+            std::printf("       pure white max error over 6 frames: %.6f\n", worst_flat);
+            CHECK(worst_flat < 1e-4f, "pure white must stay white (no dither at the top end)");
+        } else if (scene == 2) {
+            std::printf("       flat colour max error over 6 frames: %.5f\n", worst_flat);
+            CHECK(worst_flat <= 1.0f / 255.0f + 1e-5f, "a flat colour must stay flat (dither only, no tile grid)");
+        } else {
+            const float ramp_step = 3.0f / ((W - 1) * 3 + (H - 1) * 2) * (static_cast<float>(W) / OW);
+            std::printf("       temporal ramp max neighbour step: %.4f (ramp step %.4f)\n", worst_jump, ramp_step);
+            CHECK(worst_jump < ramp_step * 2.0f + 1.5f / 255.0f, "temporal path must not create seams on a ramp");
+        }
+    }
+    std::puts("[PASS] TestLs3GridSeamFreeAndFlatBlackSafe");
+}
+
+// Weight packs: loader rejects bad files; an all-zero pack reproduces the analytic predictor
+// (folded RepConv identity), a bias-only head moves the kernel and stays finite.
+void TestLs3WeightPackLoader() {
+    using namespace lsmod;
+    CHECK(Ls3WeightCount(Ls3ShapeForTier(1)) == 1547u && Ls3WeightCount(Ls3ShapeForTier(2)) == 4911u, "net sizes");
+    CHECK(Ls3WeightCount(Ls3ShapeForTier(2)) <= kLs3WeightsCbFloats, "Ultra fits in b2");
+    CHECK(Ls3Crc32(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0xCBF43926u, "CRC-32 check value");
+    const float probes[] = {0.0f, 1.0f, -2.5f, 0.333f, 63.9f, 6.1e-5f};
+    for (float f : probes) CHECK(std::fabs(Ls3HalfToFloat(Ls3FloatToHalf(f)) - f) <= std::fabs(f) * 1e-3f + 1e-7f, "fp16 round trip");
+
+    std::vector<float> vals(1547);
+    for (size_t i = 0; i < vals.size(); ++i) vals[i] = std::sin(static_cast<float>(i)) * 0.5f;
+    const std::vector<uint8_t> good = BuildLs3Weights(1, vals);
+    Ls3WeightPack pack;
+    std::string err;
+    CHECK(ParseLs3Weights(good.data(), good.size(), pack, &err), err.c_str());
+    CHECK(pack.tier_id == 1 && pack.values.size() == 1547u && std::fabs(pack.values[7] - vals[7]) < 1e-3f, "parsed pack");
+
+    auto rejects = [&](std::vector<uint8_t> bytes, const char* what) {
+        Ls3WeightPack p;
+        CHECK(!ParseLs3Weights(bytes.data(), bytes.size(), p, nullptr), what);
+    };
+    auto patch_payload = [&](uint16_t h) {
+        std::vector<uint8_t> b = good;
+        std::memcpy(&b[kLs3HeaderBytes + 10], &h, 2);
+        const uint32_t crc = Ls3Crc32(&b[kLs3HeaderBytes], b.size() - kLs3HeaderBytes); // valid CRC, bad value
+        std::memcpy(&b[20], &crc, 4);
+        return b;
+    };
+    std::vector<uint8_t> b = good; b[0] = 'X'; rejects(b, "bad magic");
+    b = good; b[4] = 2; rejects(b, "bad version");
+    b = good; b[8] = 3; rejects(b, "bad tier");
+    b = good; b[12] ^= 1; rejects(b, "channel counts do not match the tier");
+    b = good; b[kLs3HeaderBytes + 3] ^= 0x10; rejects(b, "CRC mismatch");
+    b = good; b.resize(b.size() - 2); rejects(b, "truncated payload");
+    b = good; b.resize(10); rejects(b, "truncated header");
+    rejects(patch_payload(0x7E00), "NaN");
+    rejects(patch_payload(0x7C00), "Inf");
+    rejects(patch_payload(Ls3FloatToHalf(65.0f)), "|value| > 64");
+    rejects(BuildLs3Weights(2, vals), "Ultra tier with an Eco-sized payload");
+    Ls3WeightPack builtin;
+    CHECK(!Ls3BuiltinWeights(1, builtin) && !Ls3BuiltinWeights(2, builtin), "no trained pack is baked in yet");
+    std::puts("[PASS] TestLs3WeightPackLoader");
+}
+
+void TestLs3NeuralPathEquivalence(Env& env) {
+    ID3D11Device* dev = env.dev.Get();
+    ID3D11DeviceContext* ctx = env.ctx.Get();
+    Rig rig;
+    rig.in_w = 48; rig.in_h = 48; rig.out_w = 72; rig.out_h = 72;
+    rig.Setup(dev, env.ori, 147, TestPattern(48, 48));
+    rig.out = MakeOutF32(dev, 72, 72);
+    lsmod::LS1_CB cb{48, 48, 48, 48, 0, 0, 0, 0, 72, 72, 0, 0};
+    rig.cb = MakeCb(dev, &cb, sizeof(cb));
+
+    for (uint32_t tier = 1; tier <= 2; ++tier) {
+        lsmod::Ls3Config cfg;
+        cfg.tier = tier;
+        cfg.temporal_strength = 0.0f; // single-frame comparison
+        cfg.anti_pump_strength = 0.0f;
+        auto analytic = MakeLs3(env, cfg);
+        auto neural = MakeLs3(env, cfg);
+        CHECK(!analytic->NeuralLoaded(), "no weights file: analytic predictor");
+        rig.RunAll(ctx, analytic.get());
+        const auto ref = ReadbackF32(dev, ctx, rig.out.tex.Get());
+        const auto ref_kf1 = ReadbackRaw(dev, ctx, analytic->KernelField1ForTesting(), 4);
+
+        lsmod::Ls3WeightPack zero;
+        zero.tier_id = tier;
+        zero.shape = lsmod::Ls3ShapeForTier(tier);
+        zero.values.assign(lsmod::Ls3WeightCount(zero.shape), 0.0f);
+        CHECK(neural->SetWeightsForTesting(&zero) && neural->NeuralLoaded(), "zero pack uploads");
+        rig.RunAll(ctx, neural.get());
+        CHECK((neural->LastModeFlags() & lsmod::kLs3FlagNeural) != 0, "neural flag set for the matching tier");
+        const auto zero_out = ReadbackF32(dev, ctx, rig.out.tex.Get());
+        const auto zero_kf1 = ReadbackRaw(dev, ctx, neural->KernelField1ForTesting(), 4);
+        std::printf("       tier %u zero-weight net vs analytic: max |diff| = %.6f\n", tier, MaxAbsDiff(zero_out, ref));
+        CHECK(zero_kf1 == ref_kf1, "zero residuals must reproduce the analytic kernel field exactly");
+        CHECK(MaxAbsDiff(zero_out, ref) < 1e-5f, "zero residuals must reproduce the analytic output");
+
+        // Bias-only head: r1 (scale) and r5 (amplitude) nudged, everything else zero.
+        lsmod::Ls3WeightPack bias = zero;
+        const uint32_t C = zero.shape.ctx_channels, Cb = zero.shape.kernel_channels;
+        auto block = [](uint32_t n) { return 3u * n * n + 13u * n; };
+        const uint32_t head_b = 8u * C + C + 2u * block(C) + (8u + C) * Cb + Cb + block(Cb) + Cb * 7u;
+        CHECK(head_b + 7u == lsmod::Ls3WeightCount(zero.shape), "head bias is the last 7 values");
+        bias.values[head_b + 1] = 0.5f;
+        bias.values[head_b + 5] = 0.5f;
+        CHECK(neural->SetWeightsForTesting(&bias), "bias pack uploads");
+        rig.RunAll(ctx, neural.get());
+        CHECK(AllFinite(ReadbackF32(dev, ctx, rig.out.tex.Get())), "bias-only head output finite");
+        CHECK(ReadbackRaw(dev, ctx, neural->KernelField1ForTesting(), 4) != ref_kf1, "head bias must change the kernel field");
+
+        // Wrong-tier pack: ignored, analytic path.
+        lsmod::Ls3WeightPack other = zero;
+        other.tier_id = 3 - tier;
+        other.shape = lsmod::Ls3ShapeForTier(other.tier_id);
+        other.values.assign(lsmod::Ls3WeightCount(other.shape), 0.25f);
+        neural->SetWeightsForTesting(&other);
+        rig.RunAll(ctx, neural.get());
+        CHECK((neural->LastModeFlags() & lsmod::kLs3FlagNeural) == 0, "a pack for the other tier is not used");
+        CHECK(ReadbackRaw(dev, ctx, neural->KernelField1ForTesting(), 4) == ref_kf1, "other-tier pack: analytic kernel field");
+    }
+    std::puts("[PASS] TestLs3NeuralPathEquivalence");
+}
+
 int main() {
     {
         wchar_t tmp[MAX_PATH]{};
@@ -936,6 +1204,7 @@ int main() {
     TestLs3IniAndCapabilities();
     TestLs3VariantBitOrthogonality();
     TestLs3RoutingSkipsLs2();
+    TestLs3WeightPackLoader();
 
     Env env;
     const D3D_FEATURE_LEVEL req[] = {D3D_FEATURE_LEVEL_11_0};
@@ -951,6 +1220,10 @@ int main() {
         TestLs3StateRestore(env);
         TestLs3QualityVsGroundTruth(env);
         TestLs3LazyDeviceBinding(env);
+        TestLs3DualRateSyntheticIsolation(env);
+        TestLs3AdaptiveSynthGuard(env);
+        TestLs3GridSeamFreeAndFlatBlackSafe(env);
+        TestLs3NeuralPathEquivalence(env);
         FreeLibrary(env.ori);
     } else if (env.dev) {
         std::puts("[SKIP] LS3 tests need the real LS1 shaders (Steam original Lossless.dll not found)");

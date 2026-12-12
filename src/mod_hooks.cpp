@@ -860,6 +860,10 @@ bool ModHooks::Initialize(const ModConfig& config, HMODULE self_module) {
         Ls3Config ls3_cfg;
         ls3_cfg.detail_strength = config_.ls3_detail_strength;
         ls3_cfg.tier = config_.ls3_tier;
+        ls3_cfg.temporal_strength = config_.ls3_temporal_strength;
+        ls3_cfg.anti_pump_strength = config_.ls3_anti_pump_strength;
+        ls3_cfg.chroma_clarity = config_.ls3_chroma_clarity;
+        ls3_cfg.weights_file = config_.ls3_weights_file;
         ls3_ = std::make_unique<LS3Pipeline>(ls3_cfg);
     }
     lsfg4_ = std::make_unique<LSFG4Pipeline>(config_);
@@ -1573,6 +1577,11 @@ void STDMETHODCALLTYPE ModHooks::Hooked_Dispatch(
             ScopedFlag guard(t_in_internal_d3d);
             TrackedShader ts{};
             ts.entry = entry;
+            // One LSFG synthesis dispatch per generated frame: tells LS3 the next upscaled frame is an
+            // LSFG sub-frame (read-only hint; LSFG itself is routed below as before).
+            if (entry->role == ShaderRole::LSFG3_Shared_WarpSynth && hooks.ls3_ && hooks.Ls3Active()) {
+                hooks.ls3_->NoteSynthesisDispatch(hooks.Lsfg4Active());
+            }
             // LS3 owns every LS1 dispatch while active: if it declines (not ready), vanilla LS1 runs,
             // never LS2.
             const bool handled =

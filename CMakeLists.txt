@@ -14,6 +14,7 @@ add_library(ls2_lsfg4_core STATIC
     src/mod_hooks.cpp
     src/ls2_pipeline.cpp
     src/ls3_pipeline.cpp
+    src/ls3_weights.cpp
     src/lsfg4_pipeline.cpp
     src/capture_opt.cpp
     src/telemetry.cpp

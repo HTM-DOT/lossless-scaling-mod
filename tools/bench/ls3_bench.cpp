@@ -240,7 +240,8 @@ Method MakeMethod(const std::string& name, ID3D11Device* dev, const std::wstring
 // retry without WARNINGS_ARE_ERRORS, so this check reports whether that retry would be needed.
 void StrictCompileCheck(const std::wstring& sdir) {
     const std::wstring file = sdir + L"\\ls3_upscale.hlsl";
-    for (const char* e : {"CS_LS3_NeutralBilinear", "CS_LS3_PredictKernelField", "CS_LS3_ContinuousReconstruct"}) {
+    for (const char* e : {"CS_LS3_NeutralBilinear", "CS_LS3_CoarsePyramid", "CS_LS3_ContextAndMotion", "CS_LS3_ContextNet",
+                          "CS_LS3_PredictKernelField", "CS_LS3_ContinuousReconstructTSR"}) {
         ComPtr<ID3DBlob> code, err;
         const HRESULT hr = D3DCompileFromFile(file.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, e, "cs_5_0",
                                               D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0,
@@ -377,20 +378,32 @@ int BenchMode(HMODULE ori, const std::wstring& sdir, const std::vector<uint32_t>
     auto devs = Devices(warp);
     if (devs.empty()) { std::fprintf(stderr, "error: no D3D11 hardware adapter (pass --warp for WARP)\n"); return 3; }
     StrictCompileCheck(sdir);
-    std::printf("Adapter,InRes,OutRes,LS1_ms,LS2_ms,LS3_Eco_ms,LS3_Ultra_ms\n");
+    // LS3 *_ms = real frame (A0 + A1 + B + C, history write); *_X2_ms = mean of one LSFG sub-frame (B + C,
+    // read-only history) and one real frame, i.e. the per-presented-frame cost under LSFG X2.
+    std::printf("Adapter,InRes,OutRes,LS1_ms,LS2_ms,LS3_Eco_ms,LS3_Ultra_ms,LS3_Eco_X2_ms,LS3_Ultra_X2_ms\n");
     for (Gpu& g : devs) {
         for (size_t s = 0; s + 3 < sizes.size(); s += 4) {
             const uint32_t iw = sizes[s], ih = sizes[s + 1], ow = sizes[s + 2], oh = sizes[s + 3];
-            double ms[4] = {-1, -1, -1, -1};
+            double ms[6] = {-1, -1, -1, -1, -1, -1};
             const char* names[4] = {"ls1", "ls2", "ls3_eco", "ls3_ultra"};
             for (int k = 0; k < 4; ++k) {
                 Rig rig;
                 if (!rig.Setup(g, ori, iw, ih, ow, oh)) break;
                 rig.Upload(Pattern(iw, ih));
                 Method m = MakeMethod(names[k], g.dev.Get(), sdir);
-                if (m.ok) ms[k] = g.Time([&] { rig.Frame(m.ic); });
+                if (!m.ok) continue;
+                ms[k] = g.Time([&] { rig.Frame(m.ic); });
+                if (m.ls3) {
+                    lsmod::LS3Pipeline* p = m.ls3.get();
+                    ms[k + 2] = 0.5 * g.Time([&] {
+                        p->NoteSynthesisDispatch(true); // next frame = LSFG 4/5 sub-frame
+                        rig.Frame(m.ic);
+                        rig.Frame(m.ic);
+                    });
+                }
             }
-            std::printf("%ls,%ux%u,%ux%u,%.3f,%.3f,%.3f,%.3f\n", g.name.c_str(), iw, ih, ow, oh, ms[0], ms[1], ms[2], ms[3]);
+            std::printf("%ls,%ux%u,%ux%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", g.name.c_str(), iw, ih, ow, oh, ms[0], ms[1],
+                        ms[2], ms[3], ms[4], ms[5]);
         }
     }
     return 0;
